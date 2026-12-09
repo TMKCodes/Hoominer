@@ -74,7 +74,14 @@ Check this list before trying an idea, so dead ends are not repeated.
 
 ## Ideas not yet tried (most promising first)
 
-- Target: another miner reaches ~10 MH/s on this card, ~1.5x above run #27.
+- Target: another miner reaches ~10 MH/s on this card, ~1.3x above run #34 (7.58).
+- Profile after #31 (harness, wrong variants): ForComplex math ~23%; the rest is the linear loop (~26 integer
+  VALU + one fp64 add per wave-iteration, ~67% lane efficiency) and the queue/barrier/apply stages. The kernel
+  is VALU-bound: making idle SIMD time useful (#26) or relaxing latency (#25) lost.
+- Two steps per loop iteration (shared loop control and LDS address, ds_read2 on a 9-word layout with word 0
+  repeated): estimated ~8% of the linear iteration, ~4% overall; the second step needs predication.
+- Lane refill (#24) only makes sense with a k-local table or none: the 512 KB T table relies on a work-group's
+  lanes moving through k together.
 - Two hash chains per lane: when one waits for the nonlinear phase, the lane steps the other, attacking the ~66%
   linear-loop efficiency without more batches. Big rewrite; register pressure is the risk (now capped at 64).
 - Move more of the queue stage (input = mat*hashMod*v + nonceMod, 3 fp64) into dense waves: needs a two-pass
