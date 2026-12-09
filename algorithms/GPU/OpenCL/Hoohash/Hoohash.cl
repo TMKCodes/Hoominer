@@ -1023,10 +1023,20 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
       double matrixScaledByHash = mat[k] * hashMod;
       double matrixScaledByHashAndVector = matrixScaledByHash * v;
       double input = matrixScaledByHashAndVector + nonceMod;
-      // Same transformFactorOne as ComplexNonLinear, only used to pick a bucket.
-      double t1 = (input * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0 -
-                  floor((input * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0);
-      uint b = t1 < 0.33 ? 0u : (t1 < 0.66 ? 1u : 2u);
+      // Bucket hint: about transformFactorOne = frac(input * 1e-6 / 8), from
+      // one fp64 mul and the fraction bits (integer ops). It only decides which
+      // lane evaluates the entry (ForComplex recomputes everything exactly), so
+      // a rare off-by-one-bucket near 0.33 / 0.66 costs time, never a wrong
+      // hash. y = m * 2^(e-52); its fraction is the low 52 bits of m << e.
+      uint b;
+      {
+        ulong yb = as_ulong(input * (COMPLEX_TRANSFORM_MULTIPLIER / 8.0));
+        int e = (int)((yb >> 52) & 0x7FFul) - 1023;
+        ulong m = (yb & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
+        uint f = (uint)(((m << (uint)clamp(e, 0, 63)) & 0xFFFFFFFFFFFFFul) >> 20);
+        f = e < 0 ? 0u : f; // y < 1: hint only
+        b = f < 0x547AE147u ? 0u : (f < 0xA8F5C28Fu ? 1u : 2u); // 0.33, 0.66 * 2^32
+      }
       slot = &q->in[b][atomic_inc(&c[b])];
       *slot = input;
     }
