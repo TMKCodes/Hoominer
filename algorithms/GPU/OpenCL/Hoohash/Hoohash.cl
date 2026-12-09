@@ -912,8 +912,18 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 // instead of running every function's code for a few lanes each. Exact:
 // ForComplex runs unchanged on the same input; the bucket only decides which
 // lane computes it.
+// Larger work-groups fill the nonlinear queue more densely (harness, AMD
+// RX 6600 XT: 128 3.59, 256 5.52, 384 6.09, 512 6.25, 640 6.03, 768 6.36 MH/s;
+// 1024 does not fit in 64 KB of LDS). On AMD the kernel declares up to 768
+// work items with amdgpu_flat_work_group_size and the host uses the kernel's
+// CL_KERNEL_WORK_GROUP_SIZE, above the device's default limit of 256. Other
+// vendors keep 256 (the queue is ~18 KB of local memory there, ~53 KB at 768).
 #ifndef HOOHASH_WG_MAX
+#if defined(__AMDGCN__) || defined(__AMDGPU__)
+#define HOOHASH_WG_MAX 768
+#else
 #define HOOHASH_WG_MAX 256
+#endif
 #endif
 #ifndef NL_BATCH_WG
 #define NL_BATCH_WG 16
@@ -1112,9 +1122,14 @@ __kernel void Pepepow_hash(const ulong local_size, const ulong start_nonce,
 #define HOOHASH_MAX_VGPR 80
 #endif
 #if (defined(__AMDGCN__) || defined(__AMDGPU__)) && HOOHASH_MAX_VGPR > 0
-#define HOOHASH_KERNEL_ATTR __attribute__((amdgpu_num_vgpr(HOOHASH_MAX_VGPR)))
+#define HOOHASH_VGPR_ATTR __attribute__((amdgpu_num_vgpr(HOOHASH_MAX_VGPR)))
 #else
-#define HOOHASH_KERNEL_ATTR
+#define HOOHASH_VGPR_ATTR
+#endif
+#if defined(__AMDGCN__) || defined(__AMDGPU__)
+#define HOOHASH_KERNEL_ATTR                                                      HOOHASH_VGPR_ATTR __attribute__((amdgpu_flat_work_group_size(1, HOOHASH_WG_MAX)))
+#else
+#define HOOHASH_KERNEL_ATTR HOOHASH_VGPR_ATTR
 #endif
 
 __kernel HOOHASH_KERNEL_ATTR void Hoohash_hash(const ulong local_size, const ulong start_nonce,

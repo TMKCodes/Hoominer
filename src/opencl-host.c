@@ -187,6 +187,17 @@ cl_int calculate_work_sizes(StratumContext *ctx, OpenCLResources *resource)
     resource->program = NULL;
     return err;
   }
+  // The kernel's own limit wins over the device default: the Hoohash kernel
+  // declares larger work-groups on AMD (amdgpu_flat_work_group_size, 768
+  // work items, above the device's default 256), and a kernel that cannot run
+  // at the device maximum reports less here.
+  size_t kernel_work_group_size = 0;
+  if (clGetKernelWorkGroupInfo(resource->kernel, resource->device, CL_KERNEL_WORK_GROUP_SIZE,
+                               sizeof(size_t), &kernel_work_group_size, NULL) == CL_SUCCESS &&
+      kernel_work_group_size > 0)
+  {
+    resource->max_work_group_size = kernel_work_group_size;
+  }
   err = clGetKernelWorkGroupInfo(resource->kernel, resource->device, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE,
                                  sizeof(size_t), &resource->preferred_multiple, NULL);
   if (err != CL_SUCCESS)
