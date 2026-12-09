@@ -924,6 +924,7 @@ typedef struct {
   double res[HOOHASH_WG_MAX];   // ForComplex results, by owner lane
   ushort own[3][HOOHASH_WG_MAX];
   uint hw[8][HOOHASH_WG_MAX]; // hash words H[i] per lane (nibble source)
+  double nv[16]; // nibble values as double
   uint cnt[2][4]; // per batch parity: bucket sizes and active lanes
 } hoohash_nl_queue;
 
@@ -957,6 +958,9 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
   for (int i = 0; i < 8; i++)
     q->hw[i][lid] = H[i];
   __local const uint *hwl = &q->hw[0][lid];
+  // Strided: the work-group may have fewer than 16 work items.
+  for (uint i = lid; i < 16u; i += lsz)
+    q->nv[i] = NIBBLE_VALUE[i];
 #define HNIB(kk) ((hwl[(((kk) >> 3) & 7u) * HOOHASH_WG_MAX] >> (28u - 4u * ((kk) & 7u))) & 15u)
   for (uint i = lid; i < 8u; i += lsz)
     q->cnt[i >> 2][i & 3u] = 0u;
@@ -977,7 +981,7 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
           break;
         double ms = ms_next;
         ms_next = mat_scaled[min(k + 1u, HOOHASH_STEPS - 1u)];
-        double v = NIBBLE_VALUE[nib];
+        double v = q->nv[nib];
         double out = ms * v;
         acc += out;
         nl = hoohash_nl_needed(acc);
