@@ -23,3 +23,5 @@ graphify-out
 bench/last-run.*
 __pycache__/
 CLAUDE.md
+tools/gpu-prof/chain_steps.pkl
+.venv-prof/
