@@ -712,22 +712,16 @@ inline bool hoohash_nl_needed(double x) {
   return e < 4 || r <= 0x147AE147AE147Bul;
 }
 
-double ForComplex(double forComplex) {
-  double complexValue;
-  double rounds = 1.0;
-
-  complexValue = ComplexNonLinear(forComplex);
-  while (complexValue != complexValue) {
-    forComplex *= 0.1;
-    if (forComplex <= 0.1) {
-      return 0.0 * rounds;
-    }
-    rounds += 1.0;
-    complexValue = ComplexNonLinear(forComplex);
-  }
-
-  return complexValue * rounds;
-}
+// The reference retries with forComplex * 0.1 while the result is NaN or inf,
+// and returns complexValue * rounds. That never happens here: every input is
+// finite (mat <= 1e6, hashMod < 2^32, v <= 15, nonceMod <= 255), every
+// argument derived from it is finite (a = 1 + t2 is in [1, 2)), sin/cos of a
+// finite argument are finite, exp(sin + cos) is in [e^-1.5, e^1.5], sin^2 is in
+// [0, 1] and 1 / sqrt(|x| + 1) is in (0, 1]. So the loop body is unreachable
+// and rounds stays 1.0 (x * 1.0 == x). Dropping it removes a second inlined
+// copy of the whole ComplexNonLinear code. (The CPU reference would loop
+// forever in that case, since it never recomputes the value.)
+double ForComplex(double forComplex) { return ComplexNonLinear(forComplex); }
 
 ulong rotl(const ulong x, int k) { return (x << k) | (x >> (64 - k)); }
 
