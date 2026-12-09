@@ -792,12 +792,25 @@ inline uint hoohash_nibble(uint k, ulong w0, ulong w1, ulong w2, ulong w3) {
   return (uint)(w >> (60u - 4u * (k & 15u))) & 15u;
 }
 
+// (ulong)x mod 2^64 for finite 0 <= x < 2^64 (truncation), read from the bits.
+// Only the low byte is used, and (a + b) & 0xFF depends only on the low bytes
+// of a and b. Avoids the fp64 -> u64 conversion, which is ~5 slow fp64 ops.
+// x = m * 2^(e-52); e < 0 means x < 1, so the result is 0 (also for -0).
+inline ulong hoohash_trunc_u64(double x) {
+  ulong b = as_ulong(x);
+  int e = (int)((b >> 52) & 0x7FFul) - 1023;
+  ulong m = (b & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
+  ulong t = e <= 52 ? (m >> (uint)clamp(52 - e, 0, 63))
+                    : (m << (uint)clamp(e - 52, 0, 63));
+  return e < 0 ? 0ul : t;
+}
+
 // After the step at k: end of row -> fold product[i] into the scaled bytes.
 inline void hoohash_advance(uint *k, double *acc, ulong *prev, ulong *s0,
                             ulong *s1, ulong *s2, ulong *s3) {
   uint kk = *k;
   if ((kk & 63u) == 63u) {
-    ulong p = (ulong)(*acc);
+    ulong p = hoohash_trunc_u64(*acc);
     if (kk & 64u) {
       ulong b = (*prev + p) & 0xFFul;
       *s0 = (*s0 << 8) | (*s1 >> 56);
