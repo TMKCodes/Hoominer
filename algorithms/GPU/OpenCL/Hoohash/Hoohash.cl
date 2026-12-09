@@ -867,9 +867,14 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
   bool nl = true; // TransformFactor(0.0) <= 0.02
   uint k = 0;
   while (k < HOOHASH_STEPS) {
-    for (uint it = 0; it < NL_BATCH && k < HOOHASH_STEPS && !nl;
-         it++) {
-      double v = NIBBLE_VALUE[hoohash_nibble(k, w0, w1, w2, w3)];
+    for (uint it = 0; it < NL_BATCH && k < HOOHASH_STEPS; it++) {
+      uint nib = hoohash_nibble(k, w0, w1, w2, w3);
+      // A nonlinear step with v == 0 adds ForComplex(nonceMod) * 0 * 1234 =
+      // +0 (ForComplex is finite and >= 0 for nonceMod in [0, 255]), the same
+      // as the linear formula mat_scaled * 0, so it stays in this loop.
+      if (nl && nib != 0u)
+        break;
+      double v = NIBBLE_VALUE[nib];
       double out = mat_scaled[k] * v;
       acc += out;
       nl = hoohash_nl_needed(acc);
