@@ -757,6 +757,44 @@ int compare_target(uchar *hash, __global uchar *target) {
 __constant double NIBBLE_VALUE[16] = {0.0, 1.0, 2.0,  3.0,  4.0,  5.0,  6.0,  7.0,
                                       8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0};
 
+// Lanes of a wave advance through the 4096-step chain independently. The
+// cheap linear step runs in a loop that a lane leaves as soon as it needs the
+// expensive nonlinear step; the nonlinear step then runs once for all lanes
+// that are waiting. Without this, a wave runs the nonlinear code whenever any
+// one lane needs it (~48% of steps for 32 lanes at ~2% per lane).
+#ifndef NL_BATCH
+#define NL_BATCH 64
+#endif
+
+#define HOOHASH_STEPS 4096u
+
+// Nibble k&63 of the hash: vector[2i] = hashBytes[i] >> 4, vector[2i+1] = & 0xF.
+inline uint hoohash_nibble(uint k, ulong w0, ulong w1, ulong w2, ulong w3) {
+  uint q = (k >> 4) & 3u;
+  ulong w = q == 0 ? w0 : (q == 1 ? w1 : (q == 2 ? w2 : w3));
+  return (uint)(w >> (60u - 4u * (k & 15u))) & 15u;
+}
+
+// After the step at k: end of row -> fold product[i] into the scaled bytes.
+inline void hoohash_advance(uint *k, double *acc, ulong *prev, ulong *s0,
+                            ulong *s1, ulong *s2, ulong *s3) {
+  uint kk = *k;
+  if ((kk & 63u) == 63u) {
+    ulong p = (ulong)(*acc);
+    if (kk & 64u) {
+      ulong b = (*prev + p) & 0xFFul;
+      *s0 = (*s0 << 8) | (*s1 >> 56);
+      *s1 = (*s1 << 8) | (*s2 >> 56);
+      *s2 = (*s2 << 8) | (*s3 >> 56);
+      *s3 = (*s3 << 8) | b;
+    } else {
+      *prev = p;
+    }
+    *acc = 0.0;
+  }
+  *k = kk + 1u;
+}
+
 // mat:        the job matrix (only read on the rare nonlinear path).
 // mat_scaled: mat[k] * 0.0001, precomputed on the host once per job with the
 //             same single IEEE rounding as the reference, read on the hot path.
@@ -764,10 +802,8 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
                                  __constant double *mat_scaled,
                                  const uchar *hashBytes, uchar *output,
                                  ulong nonce) {
-  double product[64];
-  uchar scaledValues[32] = {0};
-  __private uchar result[32] = {0};
-  uint H[8] = {0};
+  __private uchar result[32];
+  uint H[8];
   for (int i = 0; i < 8; i++) {
     H[i] = ((uint)hashBytes[i * 4] << 24) | ((uint)hashBytes[i * 4 + 1] << 16) |
            ((uint)hashBytes[i * 4 + 2] << 8) | (uint)hashBytes[i * 4 + 3];
@@ -776,9 +812,6 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
       (double)(H[0] ^ H[1] ^ H[2] ^ H[3] ^ H[4] ^ H[5] ^ H[6] ^ H[7]);
   double nonceMod = (nonce & 0xFF);
   double multiplier = 1234;
-  // vector[2i] = hashBytes[i] >> 4, vector[2i+1] = hashBytes[i] & 0xF.
-  // Packed high-nibble-first into 4 words so the inner loop shifts nibbles out
-  // of a register instead of indexing a private array.
   ulong words[4];
   for (int q = 0; q < 4; q++) {
     ulong w = 0;
@@ -787,39 +820,39 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
     }
     words[q] = w;
   }
+  ulong w0 = words[0], w1 = words[1], w2 = words[2], w3 = words[3];
 
+  ulong s0 = 0, s1 = 0, s2 = 0, s3 = 0, prev = 0;
+  double acc = 0.0; // product[k >> 6]
   double sw = 0.0;
-  for (int i = 0; i < 64; i++) {
-    double acc = 0.0; // product[i], kept in a register for the whole row
-    ulong w = 0;
-    for (int j = 0; j < 64; j++) {
-      if ((j & 15) == 0) {
-        w = words[j >> 4];
-      }
-      double v = NIBBLE_VALUE[(uint)(w >> 60)];
-      w <<= 4;
-      if (sw <= 0.02) {
-        double matrixScaledByHash = mat[i * 64 + j] * hashMod;
-        double matrixScaledByHashAndVector = matrixScaledByHash * v;
-        double input = matrixScaledByHashAndVector + nonceMod;
-        double transformedInput = ForComplex(input);
-        double scaledByVector = transformedInput * v;
-        double output = scaledByVector * multiplier;
-        acc += output;
-      } else {
-        double output = mat_scaled[i * 64 + j] * v;
-        acc += output;
-      }
+  uint k = 0;
+  while (k < HOOHASH_STEPS) {
+    for (uint it = 0; it < NL_BATCH && k < HOOHASH_STEPS && !(sw <= 0.02);
+         it++) {
+      double v = NIBBLE_VALUE[hoohash_nibble(k, w0, w1, w2, w3)];
+      double out = mat_scaled[k] * v;
+      acc += out;
       sw = TransformFactor(acc);
+      hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
     }
-    product[i] = acc;
+    if (k < HOOHASH_STEPS && sw <= 0.02) {
+      double v = NIBBLE_VALUE[hoohash_nibble(k, w0, w1, w2, w3)];
+      double matrixScaledByHash = mat[k] * hashMod;
+      double matrixScaledByHashAndVector = matrixScaledByHash * v;
+      double input = matrixScaledByHashAndVector + nonceMod;
+      double transformedInput = ForComplex(input);
+      double scaledByVector = transformedInput * v;
+      double out = scaledByVector * multiplier;
+      acc += out;
+      sw = TransformFactor(acc);
+      hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
+    }
   }
-  for (int i = 0; i < 64; i += 2) {
-    ulong pval = (ulong)product[i] + (ulong)product[i + 1];
-    scaledValues[i / 2] = (uchar)(pval & 0xFF);
-  }
-  for (int i = 0; i < 32; i++) {
-    result[i] = hashBytes[i] ^ scaledValues[i];
+  for (int i = 0; i < 8; i++) {
+    result[i] = hashBytes[i] ^ (uchar)(s0 >> (56 - 8 * i));
+    result[8 + i] = hashBytes[8 + i] ^ (uchar)(s1 >> (56 - 8 * i));
+    result[16 + i] = hashBytes[16 + i] ^ (uchar)(s2 >> (56 - 8 * i));
+    result[24 + i] = hashBytes[24 + i] ^ (uchar)(s3 >> (56 - 8 * i));
   }
   blake3_hasher hasher;
   blake3_hasher_init(&hasher);

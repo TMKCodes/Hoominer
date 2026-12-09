@@ -1,0 +1,34 @@
+# GPU kernel optimisation notes (OpenCL Hoohash, RX 6600 XT / gfx1032)
+
+One line per experiment: idea -> result (rate, % vs best at the time) -> why.
+Check this list before trying an idea, so dead ends are not repeated.
+
+## Facts about the algorithm worth remembering
+
+- Per hash: a serial chain of 4096 steps (64 rows x 64 columns). Each step is
+  either the cheap linear path (`acc += mat*1e-4*v`) or, when
+  `frac(acc/1024) <= 0.02`, the expensive nonlinear path (fp64 sin/cos/exp/sqrt
+  on arguments up to ~6e16, so with full argument reduction).
+- About 2% of steps per lane take the nonlinear path, but a 32-wide wave runs it
+  whenever *any* lane needs it: 1-0.98^32 ~ 48% of the steps.
+- `acc` is always >= 0 and non-decreasing within a row (every term is >= 0), so
+  `x - floor(x)` is exact and the same as `fract(x)` here.
+- Only `(ulong)product[i]` mod 256 (summed in pairs) reaches the final BLAKE3.
+- RDNA2 fp64 runs at 1/16 of the fp32 rate: every fp64 op on the hot path counts.
+
+## Experiments
+
+| # | idea | result | why |
+|---|------|--------|-----|
+| 0 | baseline (f4d5acc) | 969 kH/s | - |
+| 1 | Lanes advance through the chain on their own; the linear step loops until a lane needs the nonlinear step (max NL_BATCH=64 iterations), then the nonlinear step runs once for every waiting lane | 1.99 MH/s, +105% (run #2; #3 after rebuild 1.98) | The wave used to run the fp64 transcendental code whenever any lane needed it (~48% of steps). Now each lane waits until most of the wave needs it, so the wave runs it ~80-100 times per hash, not ~2000. Exact: same operations in the same order per lane, only the scheduling changed. |
+
+## Ideas not yet tried (most promising first)
+
+- Tune NL_BATCH (16/32/128/4096) and work-group size (64/128): the batch length sets how long finished lanes idle against how often the nonlinear code runs.
+- Exact integer test for `frac(acc/1024) <= 0.02`: acc >= 0, so it is `acc mod 1024 <= 1024*0.02` and can be read from the mantissa/exponent bits. That replaces fp64 mul+floor+sub+cmp (~3-4 fp64 ops) with a few int32 ops on every step.
+- Host-side table T[k][v] = mat_scaled[k]*v (512 KB, same single rounding) removes the per-step fp64 mul and the nibble->double load; only the fp64 add is left on the hot path.
+- Skip v == 0 steps (acc + 0 == acc exactly): 1/16 of the steps.
+- Nonlinear path: share one sincos between the Medium and Intermediate branches (only exact if OCML sin and sincos agree bit for bit, so verification has to decide).
+- Matrix reads are now per-lane gathers (lanes sit at different k): try copying mat_scaled to LDS.
+- Note: ~2.5 GH/s on this card would mean ~1e13 chain steps/s, above the card's fp32 peak (~5e12 FMA/s), so that figure must be for a different algorithm or unit.
