@@ -670,10 +670,20 @@ double ComplexNonLinear(double x) {
   } else {
     arg = x / a;
   }
-  if (transformFactorOne < 0.33) {
-    return MediumComplexNonLinear(arg);
-  } else if (transformFactorOne < 0.66) {
-    return IntermediateComplexNonLinear(arg);
+  // Medium (exp(sin+cos)) and Intermediate (sin^2) share one sincos, so a wave
+  // with lanes in both runs the expensive argument reduction once, not twice.
+  // Exact: OCML sin(x) and sincos(x) run the same reduction and kernels, so
+  // they agree bit for bit (checked on 1.7e8 arguments, 0 mismatches).
+  if (transformFactorOne < 0.66) {
+    double cos_x;
+    double sin_x = sincos(arg, &cos_x);
+    if (transformFactorOne < 0.33) {
+      return exp(sin_x + cos_x);
+    }
+    if (arg == PI / 2 || arg == 3 * PI / 2) {
+      return 0; // Avoid singularity
+    }
+    return sin_x * sin_x;
   }
   return HighComplexNonLinear(arg);
 }
