@@ -39,6 +39,9 @@ struct HoominerConfig
   bool list_gpus;
   bool benchmark;        // --benchmark: verify GPUs and measure hashrate offline
   int benchmark_seconds; // per device
+  char *benchmark_json;  // --benchmark-json: write benchmark results to this file as JSON
+  int benchmark_verify;  // --benchmark-verify: nonces checked one by one against the CPU per GPU
+  char *opencl_kernel_path; // --opencl-kernel: load the OpenCL kernel source from this file instead of the embedded copy
   bool debug;
   int selected_gpus[256];
   int selected_gpus_num;

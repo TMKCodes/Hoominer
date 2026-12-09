@@ -34,6 +34,9 @@ The benchmark runs offline. It checks every GPU's hashes against the CPU referen
 | `--list-gpus` | List GPUs with their PCI bus IDs. |
 | `--gpu-ids <id,id,...>` | Mine only on these PCI bus IDs. |
 | `--benchmark [seconds]` | Verify GPUs and measure hashrate offline (Hoohash only). |
+| `--benchmark-verify <n>` | With `--benchmark`: nonces checked one by one against the CPU per GPU (default 4096, `0` = off). |
+| `--benchmark-json <file>` | With `--benchmark`: also write the results to `<file>` as JSON. |
+| `--opencl-kernel <file>` | Compile the OpenCL kernel from `<file>` instead of the copy built into the binary. |
 | `--gpu-batch-ms <ms>` | Target duration of one GPU kernel launch. The batch size is tuned automatically to reach it (default 50, `0` = off). Lower values react to new jobs faster; higher values cost less overhead. |
 | `--gpu-work-multiplier <n>` | Starting GPU batch size multiplier. |
 | `--opencl-o <level>` | OpenCL compiler optimization level. |
@@ -60,6 +63,25 @@ The benchmark runs offline. It checks every GPU's hashes against the CPU referen
 - `miner_version`, `uptime`: miner version and uptime in seconds.
 
 The HiveOS and MMP scripts in `releases/hoominer` and the desktop GUI `hoosat-miner.py` read this endpoint.
+
+## Making the GPU kernels faster
+
+`tools/bench.py` runs the verify + benchmark loop and keeps a hashrate history in `bench/history.jsonl`:
+
+```sh
+python tools/bench.py -l "baseline"                  # verify, measure 20 s, record
+# edit algorithms/GPU/OpenCL/Hoohash/Hoohash.cl
+python tools/bench.py -l "unroll inner loop"         # no rebuild needed
+python tools/bench.py --build -l "host-side change"  # after editing C/CUDA code
+python tools/bench.py --history                      # all attempts, best marked with *
+python tools/bench.py --best                         # put the fastest verified kernel back
+```
+
+- The kernel is loaded from `Hoohash.cl` at runtime (`--opencl-kernel`), so a kernel edit is one command away from a number. `--build` also regenerates `src/hoohash_cl_data.inc`, so the binary ships the same kernel.
+- Before measuring, every GPU is checked against the CPU reference: several jobs, nonce ranges and targets, then `--benchmark-verify` nonces one at a time (a contiguous range plus random 64-bit nonces). A kernel that is fast but wrong for even 1 hash in a few thousand fails here, and the run is recorded as FAILED, never as a best.
+- Each run is compared with the previous and the best verified run on the same machine and device. A copy of every kernel measured is kept in `bench/kernels/<sha>.cl`, so any result can be reproduced.
+- `-n 3` repeats the run and records the median. `-s` sets the measured seconds (a short warm-up is not counted). Arguments after `--` go to the miner, for example `-- --opencl-build-options "-cl-mad-enable"`.
+- The exit code is 2 when a GPU fails verification and 1 on any other error.
 
 ## Building
 

@@ -18,6 +18,9 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
   config->list_gpus = false;
   config->benchmark = false;
   config->benchmark_seconds = 20;
+  config->benchmark_json = NULL;
+  config->benchmark_verify = 4096;
+  config->opencl_kernel_path = NULL;
   config->cpu_threads = 0;
   config->debug = false;
   config->opencl_optimization_level = 2;
@@ -71,6 +74,12 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
       if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')
         config->benchmark_seconds = atoi(argv[++i]);
     }
+    else if (!strcmp(argv[i], "--benchmark-json") && i + 1 < argc)
+      config->benchmark_json = argv[++i];
+    else if (!strcmp(argv[i], "--benchmark-verify") && i + 1 < argc)
+      config->benchmark_verify = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--opencl-kernel") && i + 1 < argc)
+      config->opencl_kernel_path = argv[++i];
     else if (!strcmp(argv[i], "--debug"))
       config->debug = true;
     else if (!strcmp(argv[i], "--api-port") && i + 1 < argc)
@@ -218,6 +227,9 @@ void show_config(char **argv)
   printf("\nGPU parameters: \n");
   printf("--list-gpus\t\t\t\tList gpu bus id's.\n");
   printf("--benchmark [seconds]\t\t\tCheck each GPU against the CPU reference and measure hashrate offline (default 20 s per device, hoohash only).\n");
+  printf("--benchmark-json <file>\t\tWith --benchmark: also write the results to <file> as JSON.\n");
+  printf("--benchmark-verify <n>\t\tWith --benchmark: check <n> nonces one by one against the CPU reference per GPU (default 4096, 0 = off).\n");
+  printf("--opencl-kernel <file>\t\tLoad the OpenCL kernel source from <file> instead of the copy built into the binary.\n");
   printf("--gpu-ids <bus-id list>\t\t\tSelect which GPU's to use, separate bus id's with comma (if not specified all devices will be used).\n");
   printf("--opencl-o <level>\t\t\tSelect OpenCL compile time optimization level.\n");
   printf("--gpu-work-multiplier <level>\t\tMultiplier for the initial GPU batch size (OpenCL global work size / CUDA grid size).\n");

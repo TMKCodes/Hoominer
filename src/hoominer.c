@@ -520,7 +520,7 @@ int initialize_mining(StratumContext *ctx, const char *username, const char *alg
         for (cl_uint i = 0; i < ctx->opencl_device_count; i++)
         {
           OpenCLResources *r = &ctx->opencl_resources[i];
-          cl_int compile_kernel_error = compile_opencl_kernel_from_xxd_header(ctx, r, Hoohash_cl, Hoohash_cl_len, kernel_name, required_extensions, 1);
+          cl_int compile_kernel_error = compile_opencl_kernel_from_xxd_header(ctx, r, hoohash_cl_source, hoohash_cl_source_len, kernel_name, required_extensions, 1);
           if (compile_kernel_error != CL_SUCCESS)
           {
             // One broken driver/device must not stop the others from mining.
@@ -701,6 +701,11 @@ int main(int argc, char **argv)
 
   // Initialize mining resources
   apply_opencl_cache_env(config);
+  if (config->opencl_kernel_path && hoohash_cl_load_file(config->opencl_kernel_path) != 0)
+  {
+    cleanup(1);
+    return 1;
+  }
   if (initialize_mining(ctx, config->username, config->algorithm, exe_dir) != 0)
   {
     printf("Failed to initialize mining resources.\n");
@@ -723,7 +728,7 @@ int main(int argc, char **argv)
       cleanup(1);
       return 1;
     }
-    int bench_status = run_hoohash_benchmark(ctx, config->benchmark_seconds);
+    int bench_status = run_hoohash_benchmark(ctx, config->benchmark_seconds, config->benchmark_json);
     fflush(stdout);
     // cleanup() always exits; report a failed GPU check via the exit code.
     if (bench_status != 0)

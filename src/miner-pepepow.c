@@ -658,7 +658,7 @@ void *mining_opencl_thread_pepepow(void *arg)
         printf("Resetting OpenCL device %d (interval %d s)\n",
                thread_index, ctx->config->opencl_reset_interval);
         cl_int reset_err = opencl_reinit_device(ctx, &ctx->opencl_resources[thread_index],
-                                                Hoohash_cl, Hoohash_cl_len, "Pepepow_hash",
+                                                hoohash_cl_source, hoohash_cl_source_len, "Pepepow_hash",
                                                 required_extensions, 1);
         if (reset_err != CL_SUCCESS)
         {

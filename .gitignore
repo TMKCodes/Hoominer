@@ -19,3 +19,6 @@ Makefile
 *.exp
 CMakeFiles/
 CMakeCache.txt
+graphify-out
+bench/last-run.*
+__pycache__/

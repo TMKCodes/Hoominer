@@ -579,7 +579,7 @@ void *mining_opencl_thread(void *arg)
       {
         const char *required_extensions[] = {"cl_khr_fp64"};
         printf("Resetting OpenCL device %d (interval %d s)\n", thread_index, ctx->config->opencl_reset_interval);
-        cl_int reset_err = opencl_reinit_device(ctx, resource, Hoohash_cl, Hoohash_cl_len, "Hoohash_hash", required_extensions, 1);
+        cl_int reset_err = opencl_reinit_device(ctx, resource, hoohash_cl_source, hoohash_cl_source_len, "Hoohash_hash", required_extensions, 1);
         if (reset_err != CL_SUCCESS)
         {
           fprintf(stderr, "OpenCL reset failed for device %d: %d\n", thread_index, reset_err);
@@ -894,45 +894,298 @@ int start_mining_threads(StratumContext *ctx, MiningState *ms)
 /* Offline benchmark and GPU self-check (--benchmark)                         */
 /* ------------------------------------------------------------------------- */
 
-#define BENCH_VERIFY_ROUNDS 4
+#define BENCH_VERIFY_JOBS 4
+#define BENCH_VERIFY_STARTS 4
+#define BENCH_MAX_WARMUP_MS 3000.0
 
-/* Deterministic synthetic job so runs are comparable between machines. */
-static void benchmark_make_job(State *state)
+typedef struct
+{
+  const char *backend; /* "opencl", "cuda" or "cpu" */
+  char name[320];
+  int bus;             /* PCI bus id, -1 for the CPU */
+  int verified;        /* 1 passed, 0 failed, -1 not checked (the CPU is the reference) */
+  int checks;          /* verification checks passed */
+  uint64_t hashes;     /* hashes in the measured window (after warm-up) */
+  double seconds;      /* length of the measured window */
+  double hashrate;     /* H/s */
+  uint64_t batch;      /* work items per launch at the end of the run */
+  uint64_t local;      /* OpenCL work-group size / CUDA block size */
+  uint64_t launches;   /* kernel launches in the measured window */
+  double verify_seconds; /* time spent in the single-nonce check */
+  char error[512];
+} BenchResult;
+
+/* Deterministic synthetic jobs so runs are comparable between machines and
+ * builds. The hashrate is measured on job 0; the others widen the check. */
+static void benchmark_make_job(State *state, int job)
 {
   memset(state, 0, sizeof(*state));
   for (int i = 0; i < DOMAIN_HASH_SIZE; i++)
-    state->PrevHeader[i] = (uint8_t)(i * 37 + 11);
-  state->Timestamp = 1700000000000LL;
+    state->PrevHeader[i] = (uint8_t)(i * 37 + 11 + job * 101);
+  state->Timestamp = 1700000000000LL + job * 1000LL;
   generateHoohashMatrix(state->PrevHeader, state->mat);
 }
 
-static const uint64_t bench_verify_starts[BENCH_VERIFY_ROUNDS] = {
+static const uint64_t bench_verify_starts[BENCH_VERIFY_STARTS] = {
     0x0000000000001000ULL, 0x00000123456789ABULL, 0x7FFFFFFFFFFF0000ULL, 0xFEDCBA9876540000ULL};
 
-/* Checks one GPU result against the CPU reference. Returns 1 when it matches. */
-static int benchmark_check_result(const char *device, State *state, uint64_t nonce, const uint8_t *gpu_hash)
+typedef struct
+{
+  OpenCLResources *cl;
+  cl_ulong cl_local;
+  CudaResources *cuda;
+  int verify_count; /* nonces to check one by one (--benchmark-verify) */
+} BenchDevice;
+
+/* One launch of about `want` work items from `start`. *items receives the
+ * number actually launched. Returns 0 on success, the backend error otherwise. */
+static int bench_launch(BenchDevice *d, State *s, uint8_t *target, uint64_t start, uint64_t want,
+                        uint64_t *items, uint64_t *nonce, uint8_t *hash)
+{
+  if (d->cuda)
+  {
+    CudaResult r = {0};
+    int err = run_cuda_hoohash_kernel(d->cuda, s->PrevHeader, target, s->mat, (long long)s->Timestamp, start, &r);
+    uint64_t block = d->cuda->optimal_block_size > 0 ? d->cuda->optimal_block_size : 1;
+    *items = (uint64_t)d->cuda->optimal_grid_size * block;
+    *nonce = r.nonce;
+    memcpy(hash, r.hash, DOMAIN_HASH_SIZE);
+    return err;
+  }
+  for (;;)
+  {
+    uint64_t groups = (want + d->cl_local - 1) / d->cl_local;
+    *items = (groups > 0 ? groups : 1) * d->cl_local;
+    OpenCLResult r = {0};
+    cl_int err = run_opencl_hoohash_kernel(d->cl, *items, d->cl_local, s->PrevHeader, target, s->mat,
+                                           s->Timestamp, start, &r);
+    if (err == CL_INVALID_WORK_GROUP_SIZE && d->cl_local > 1)
+    {
+      d->cl_local /= 2;
+      continue;
+    }
+    *nonce = r.nonce;
+    memcpy(hash, r.hash, DOMAIN_HASH_SIZE);
+    return err;
+  }
+}
+
+/* Checks one reported result against the CPU reference: it must exist, lie in
+ * the launched nonce range, match the CPU hash and meet the target. */
+static int bench_check(const char *what, State *state, uint8_t *target, uint64_t start, uint64_t items,
+                       uint64_t nonce, const uint8_t *gpu_hash, BenchResult *res)
 {
   uint8_t cpu_hash[DOMAIN_HASH_SIZE];
   if (nonce == 0)
   {
-    printf("  [FAIL] %s: kernel reported no result for a target every hash meets\n", device);
+    snprintf(res->error, sizeof(res->error), "%s: kernel reported no result although the target guarantees one", what);
+    return 0;
+  }
+  if (nonce < start || nonce - start >= items)
+  {
+    snprintf(res->error, sizeof(res->error), "%s: reported nonce %" PRIu64 " is outside the launched range [%" PRIu64 ", %" PRIu64 ")",
+             what, nonce, start, start + items);
     return 0;
   }
   state->Nonce = nonce;
   CalculateProofOfWorkValue(state, cpu_hash);
   if (memcmp(cpu_hash, gpu_hash, DOMAIN_HASH_SIZE) != 0)
   {
-    printf("  [FAIL] %s: hash mismatch at nonce %" PRIu64 " (GPU results would be rejected)\n", device, nonce);
+    snprintf(res->error, sizeof(res->error), "%s: hash mismatch at nonce %" PRIu64 " (GPU results would be rejected)", what, nonce);
     print_hex("    CPU", cpu_hash, DOMAIN_HASH_SIZE);
     print_hex("    GPU", gpu_hash, DOMAIN_HASH_SIZE);
+    return 0;
+  }
+  if (compare_target(cpu_hash, target, DOMAIN_HASH_SIZE) > 0)
+  {
+    snprintf(res->error, sizeof(res->error), "%s: reported nonce %" PRIu64 " does not meet the target", what, nonce);
     return 0;
   }
   return 1;
 }
 
-static void benchmark_print_rate(const char *device, uint64_t hashes, double elapsed_ms)
+#define BENCH_CONTIGUOUS_START 0x10000ULL
+
+/* Launches exactly one work item, so the result is the hash of `nonce` itself
+ * (with a target every hash meets). */
+static int bench_launch_one(BenchDevice *d, State *s, uint8_t *easy, uint64_t nonce, uint64_t *found, uint8_t *hash)
 {
-  double rate = elapsed_ms > 0 ? hashes / (elapsed_ms / 1000.0) : 0.0;
+  if (d->cuda)
+  {
+    const size_t grid = d->cuda->optimal_grid_size, block = d->cuda->optimal_block_size;
+    d->cuda->optimal_grid_size = 1;
+    d->cuda->optimal_block_size = 1;
+    CudaResult r = {0};
+    int err = run_cuda_hoohash_kernel(d->cuda, s->PrevHeader, easy, s->mat, (long long)s->Timestamp, nonce, &r);
+    d->cuda->optimal_grid_size = grid;
+    d->cuda->optimal_block_size = block;
+    *found = r.nonce;
+    memcpy(hash, r.hash, DOMAIN_HASH_SIZE);
+    return err;
+  }
+  OpenCLResult r = {0};
+  cl_int err = run_opencl_hoohash_kernel(d->cl, 1, 1, s->PrevHeader, easy, s->mat, s->Timestamp, nonce, &r);
+  *found = r.nonce;
+  memcpy(hash, r.hash, DOMAIN_HASH_SIZE);
+  return err;
+}
+
+static uint64_t bench_splitmix64(uint64_t *x)
+{
+  uint64_t z = (*x += 0x9E3779B97F4A7C15ULL);
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  return z ^ (z >> 31);
+}
+
+/*
+ * The batch checks above see only the one winning nonce per launch, so a bug
+ * that breaks 1 hash in a few thousand slips through them. Here every nonce is
+ * launched on its own and compared with the CPU: half of them one contiguous
+ * range (any pattern in the low nonce bits), half pseudo-random 64-bit nonces
+ * spread over all jobs (high bits, other matrices).
+ */
+static int benchmark_verify_each(BenchDevice *d, BenchResult *res)
+{
+  const int count = d->verify_count;
+  if (count <= 0)
+    return 1;
+  uint8_t easy[DOMAIN_HASH_SIZE], gpu_hash[DOMAIN_HASH_SIZE], cpu_hash[DOMAIN_HASH_SIZE];
+  memset(easy, 0xFF, sizeof(easy));
+  const int contiguous = count / 2, scattered = count - contiguous;
+  uint64_t rng = 0x5EEDB0B5ULL, first_bad = 0;
+  int wrong = 0, done = 0, first_bad_job = 0;
+  State state;
+  double start = mining_now_ms();
+
+  for (int job = 0; job < BENCH_VERIFY_JOBS; job++)
+  {
+    benchmark_make_job(&state, job);
+    int n = scattered / BENCH_VERIFY_JOBS + (job < scattered % BENCH_VERIFY_JOBS);
+    if (job == 0)
+      n += contiguous;
+    for (int i = 0; i < n; i++)
+    {
+      uint64_t nonce, found = 0;
+      if (job == 0 && i < contiguous)
+        nonce = BENCH_CONTIGUOUS_START + (uint64_t)i;
+      else
+        do
+          nonce = bench_splitmix64(&rng);
+        while (nonce == 0);
+      int err = bench_launch_one(d, &state, easy, nonce, &found, gpu_hash);
+      if (err != 0)
+      {
+        snprintf(res->error, sizeof(res->error), "single-nonce check: kernel launch failed: %d", err);
+        return 0;
+      }
+      state.Nonce = nonce;
+      CalculateProofOfWorkValue(&state, cpu_hash);
+      done++;
+      if (found != nonce || memcmp(cpu_hash, gpu_hash, DOMAIN_HASH_SIZE) != 0)
+      {
+        if (wrong < 3)
+        {
+          printf("  [FAIL] %s: nonce %" PRIu64 " (job %d): %s\n", res->name, nonce, job,
+                 found != nonce ? "kernel reported a different nonce" : "hash mismatch");
+          print_hex("    CPU", cpu_hash, DOMAIN_HASH_SIZE);
+          print_hex("    GPU", gpu_hash, DOMAIN_HASH_SIZE);
+        }
+        if (wrong == 0)
+        {
+          first_bad = nonce;
+          first_bad_job = job;
+        }
+        wrong++;
+      }
+    }
+  }
+  res->verify_seconds = (mining_now_ms() - start) / 1000.0;
+  if (wrong > 0)
+  {
+    snprintf(res->error, sizeof(res->error), "%d of %d nonces checked one by one are wrong (first: nonce %" PRIu64 ", job %d)",
+             wrong, done, first_bad, first_bad_job);
+    return 0;
+  }
+  res->checks += done;
+  return 1;
+}
+
+/*
+ * Verification, done before measuring so a fast but wrong kernel never gets a
+ * hashrate:
+ *   - every-hash-wins target on several jobs and nonce ranges: hash correctness,
+ *   - 1-in-256 target: the in-kernel target comparison and nonce bookkeeping,
+ *   - impossible target: no false positives,
+ *   - then benchmark_verify_each(): every nonce of a sample checked on its own.
+ */
+static int benchmark_verify(BenchDevice *d, BenchResult *res)
+{
+  State state;
+  uint8_t easy[DOMAIN_HASH_SIZE], sparse[DOMAIN_HASH_SIZE], none[DOMAIN_HASH_SIZE], hash[DOMAIN_HASH_SIZE];
+  memset(easy, 0xFF, sizeof(easy));
+  memset(none, 0x00, sizeof(none));
+  memset(sparse, 0xFF, sizeof(sparse));
+  sparse[0] = 0x00; /* most significant byte zero: about 1 in 256 hashes meet it */
+  const uint64_t unit = d->cuda ? 1 : d->cl_local;
+  uint64_t items = 0, nonce = 0;
+  char what[64];
+  int err;
+
+  res->checks = 0;
+  for (int job = 0; job < BENCH_VERIFY_JOBS; job++)
+  {
+    benchmark_make_job(&state, job);
+    for (int r = 0; r < BENCH_VERIFY_STARTS; r++)
+    {
+      snprintf(what, sizeof(what), "job %d, range %d", job, r);
+      if ((err = bench_launch(d, &state, easy, bench_verify_starts[r], unit * 4, &items, &nonce, hash)) != 0)
+        goto launch_failed;
+      if (!bench_check(what, &state, easy, bench_verify_starts[r], items, nonce, hash, res))
+        return 0;
+      res->checks++;
+    }
+  }
+
+  benchmark_make_job(&state, 0);
+  for (int r = 0; r < BENCH_VERIFY_STARTS; r++)
+  {
+    snprintf(what, sizeof(what), "1/256 target, range %d", r);
+    /* 64 work groups of >= 64 items: ~16+ expected hits, a miss is practically impossible. */
+    if ((err = bench_launch(d, &state, sparse, bench_verify_starts[r], unit * 64 < 4096 ? 4096 : unit * 64,
+                            &items, &nonce, hash)) != 0)
+      goto launch_failed;
+    if (!bench_check(what, &state, sparse, bench_verify_starts[r], items, nonce, hash, res))
+      return 0;
+    res->checks++;
+  }
+
+  snprintf(what, sizeof(what), "impossible target");
+  if ((err = bench_launch(d, &state, none, bench_verify_starts[0], unit * 64, &items, &nonce, hash)) != 0)
+    goto launch_failed;
+  if (nonce != 0)
+  {
+    snprintf(res->error, sizeof(res->error), "%s: kernel reported nonce %" PRIu64 " although no hash can meet it (false positive)",
+             what, nonce);
+    return 0;
+  }
+  res->checks++;
+  return benchmark_verify_each(d, res);
+
+launch_failed:
+  snprintf(res->error, sizeof(res->error), "%s: kernel launch failed: %d", what, err);
+  return 0;
+}
+
+static double benchmark_warmup_ms(int seconds)
+{
+  double ms = seconds * 1000.0 / 5.0;
+  return ms > BENCH_MAX_WARMUP_MS ? BENCH_MAX_WARMUP_MS : ms;
+}
+
+static void benchmark_print_rate(const BenchResult *res)
+{
+  double rate = res->hashrate;
   const char *unit = "H/s";
   if (rate >= 1e9)
   {
@@ -949,120 +1202,124 @@ static void benchmark_print_rate(const char *device, uint64_t hashes, double ela
     rate /= 1e3;
     unit = "kH/s";
   }
-  printf("  %-40s %10.2f %s  (%" PRIu64 " hashes in %.1f s)\n", device, rate, unit, hashes, elapsed_ms / 1000.0);
+  printf("  %-40s %10.2f %s  (%" PRIu64 " hashes in %.1f s", res->name, rate, unit, res->hashes, res->seconds);
+  if (res->batch > 0)
+    printf(", batch %" PRIu64 " x %" PRIu64 ", %" PRIu64 " launches", res->batch, res->local, res->launches);
+  printf(")\n");
 }
 
-static int benchmark_opencl(StratumContext *ctx, OpenCLResources *resource, int seconds)
+static void benchmark_report_verify(const BenchResult *res)
+{
+  if (res->verified)
+    printf("  [ OK ] %s: GPU hashes match the CPU reference (%d checks, single-nonce check %.1f s)\n", res->name, res->checks,
+           res->verify_seconds);
+  else
+    printf("  [FAIL] %s: %s\n", res->name, res->error);
+}
+
+/* Shared measuring loop. The first part of the run is a warm-up that is not
+ * counted, so batch auto-tuning and GPU clocks settle before timing starts. */
+static int benchmark_measure(StratumContext *ctx, BenchDevice *d, int seconds, BenchResult *res)
 {
   State state;
-  benchmark_make_job(&state);
-  uint8_t easy_target[DOMAIN_HASH_SIZE], impossible_target[DOMAIN_HASH_SIZE];
-  memset(easy_target, 0xFF, sizeof(easy_target));
+  benchmark_make_job(&state, 0);
+  uint8_t impossible_target[DOMAIN_HASH_SIZE], hash[DOMAIN_HASH_SIZE];
   memset(impossible_target, 0x00, sizeof(impossible_target));
-  char name[160];
-  snprintf(name, sizeof(name), "OpenCL %s (bus %u)", resource->device_name, resource->pci_bus_id);
+  const int target_ms = ctx->config->gpu_batch_ms > 0 ? ctx->config->gpu_batch_ms : 50;
 
-  cl_ulong local = resource->max_work_group_size > 0 ? resource->max_work_group_size : 64;
-  cl_ulong global = resource->max_global_work_size > 0 ? resource->max_global_work_size : local * 1024;
-
-  int ok = 1;
-  for (int r = 0; r < BENCH_VERIFY_ROUNDS && ok; r++)
+  uint64_t global = 0, max_grid = 0;
+  if (d->cuda)
   {
-    OpenCLResult result = {0};
-    cl_int err = run_opencl_hoohash_kernel(resource, local * 4, local, state.PrevHeader, easy_target,
-                                           state.mat, state.Timestamp, bench_verify_starts[r], &result);
-    if (err != CL_SUCCESS)
-    {
-      printf("  [FAIL] %s: kernel launch failed: %d\n", name, err);
-      return 0;
-    }
-    ok = benchmark_check_result(name, &state, result.nonce, result.hash);
+    const uint64_t block = d->cuda->optimal_block_size > 0 ? d->cuda->optimal_block_size : 1;
+    max_grid = GPU_MAX_WORK_ITEMS / block;
+    if (max_grid > (uint64_t)d->cuda->device_prop.maxGridSize[0])
+      max_grid = (uint64_t)d->cuda->device_prop.maxGridSize[0];
   }
-  if (!ok)
-    return 0;
-  printf("  [ OK ] %s: GPU hashes match the CPU reference\n", name);
+  else
+    global = d->cl->max_global_work_size > 0 ? d->cl->max_global_work_size : d->cl_local * 1024;
 
-  uint64_t hashes = 0, nonce = 1;
-  double start = mining_now_ms(), now = start;
-  while (ctx->running && now - start < seconds * 1000.0)
+  const double warmup_ms = benchmark_warmup_ms(seconds);
+  uint64_t hashes = 0, launches = 0, nonce = 1, items = 0, found = 0;
+  double begin = mining_now_ms(), start = begin, now = begin;
+  int measuring = 0;
+  while (ctx->running)
   {
-    OpenCLResult result = {0};
+    if (!measuring && now - begin >= warmup_ms)
+    {
+      measuring = 1;
+      start = now;
+      hashes = launches = 0;
+    }
+    if (measuring && now - start >= seconds * 1000.0)
+      break;
     double t0 = mining_now_ms();
-    cl_int err = run_opencl_hoohash_kernel(resource, global, local, state.PrevHeader, impossible_target,
-                                           state.mat, state.Timestamp, nonce, &result);
+    int err = bench_launch(d, &state, impossible_target, nonce, global, &items, &found, hash);
     now = mining_now_ms();
-    if (err == CL_INVALID_WORK_GROUP_SIZE && local > 1)
+    if (err != 0)
     {
-      local /= 2;
-      continue;
-    }
-    if (err != CL_SUCCESS)
-    {
-      printf("  [FAIL] %s: kernel launch failed: %d\n", name, err);
+      snprintf(res->error, sizeof(res->error), "kernel launch failed while measuring: %d", err);
       return 0;
     }
-    hashes += global;
-    nonce += global;
-    global = mining_autotune_batch(global, local, GPU_MAX_WORK_ITEMS, now - t0,
-                                   ctx->config->gpu_batch_ms > 0 ? ctx->config->gpu_batch_ms : 50);
+    if (measuring)
+    {
+      hashes += items;
+      launches++;
+    }
+    nonce += items;
+    if (d->cuda)
+      d->cuda->optimal_grid_size = (size_t)mining_autotune_batch(d->cuda->optimal_grid_size, 1, max_grid, now - t0, target_ms);
+    else
+      global = mining_autotune_batch(global, d->cl_local, GPU_MAX_WORK_ITEMS, now - t0, target_ms);
   }
-  benchmark_print_rate(name, hashes, now - start);
+  res->hashes = hashes;
+  res->launches = launches;
+  res->seconds = measuring ? (now - start) / 1000.0 : 0.0;
+  res->hashrate = res->seconds > 0 ? hashes / res->seconds : 0.0;
+  res->batch = items;
+  res->local = d->cuda ? (uint64_t)d->cuda->optimal_block_size : d->cl_local;
   return 1;
 }
 
-static int benchmark_cuda(StratumContext *ctx, CudaResources *resource, int seconds)
+static int benchmark_opencl(StratumContext *ctx, OpenCLResources *resource, int seconds, BenchResult *res)
 {
-  State state;
-  benchmark_make_job(&state);
-  uint8_t easy_target[DOMAIN_HASH_SIZE], impossible_target[DOMAIN_HASH_SIZE];
-  memset(easy_target, 0xFF, sizeof(easy_target));
-  memset(impossible_target, 0x00, sizeof(impossible_target));
-  char name[320];
-  snprintf(name, sizeof(name), "CUDA %s (bus %u)", resource->device_name, resource->pci_bus_id);
+  res->backend = "opencl";
+  res->bus = (int)resource->pci_bus_id;
+  snprintf(res->name, sizeof(res->name), "OpenCL %s (bus %u)", resource->device_name, resource->pci_bus_id);
+  BenchDevice d = {resource, resource->max_work_group_size > 0 ? resource->max_work_group_size : 64, NULL,
+                   ctx->config->benchmark_verify};
 
-  const uint64_t block_size = resource->optimal_block_size > 0 ? resource->optimal_block_size : 1;
-  uint64_t max_grid = GPU_MAX_WORK_ITEMS / block_size;
-  if (max_grid > (uint64_t)resource->device_prop.maxGridSize[0])
-    max_grid = (uint64_t)resource->device_prop.maxGridSize[0];
-
-  int ok = 1;
-  for (int r = 0; r < BENCH_VERIFY_ROUNDS && ok; r++)
-  {
-    CudaResult result = {0};
-    int err = run_cuda_hoohash_kernel(resource, state.PrevHeader, easy_target, state.mat,
-                                      (long long)state.Timestamp, bench_verify_starts[r], &result);
-    if (err != 0)
-    {
-      printf("  [FAIL] %s: kernel launch failed: %d\n", name, err);
-      return 0;
-    }
-    ok = benchmark_check_result(name, &state, result.nonce, result.hash);
-  }
-  if (!ok)
+  res->verified = benchmark_verify(&d, res);
+  benchmark_report_verify(res);
+  if (!res->verified)
     return 0;
-  printf("  [ OK ] %s: GPU hashes match the CPU reference\n", name);
-
-  uint64_t hashes = 0, nonce = 1;
-  double start = mining_now_ms(), now = start;
-  while (ctx->running && now - start < seconds * 1000.0)
+  if (!benchmark_measure(ctx, &d, seconds, res))
   {
-    CudaResult result = {0};
-    const uint64_t batch = (uint64_t)resource->optimal_grid_size * block_size;
-    double t0 = mining_now_ms();
-    int err = run_cuda_hoohash_kernel(resource, state.PrevHeader, impossible_target, state.mat,
-                                      (long long)state.Timestamp, nonce, &result);
-    now = mining_now_ms();
-    if (err != 0)
-    {
-      printf("  [FAIL] %s: kernel launch failed: %d\n", name, err);
-      return 0;
-    }
-    hashes += batch;
-    nonce += batch;
-    resource->optimal_grid_size = (size_t)mining_autotune_batch(resource->optimal_grid_size, 1, max_grid, now - t0,
-                                                                ctx->config->gpu_batch_ms > 0 ? ctx->config->gpu_batch_ms : 50);
+    res->verified = 0;
+    printf("  [FAIL] %s: %s\n", res->name, res->error);
+    return 0;
   }
-  benchmark_print_rate(name, hashes, now - start);
+  benchmark_print_rate(res);
+  return 1;
+}
+
+static int benchmark_cuda(StratumContext *ctx, CudaResources *resource, int seconds, BenchResult *res)
+{
+  res->backend = "cuda";
+  res->bus = (int)resource->pci_bus_id;
+  snprintf(res->name, sizeof(res->name), "CUDA %s (bus %u)", resource->device_name, resource->pci_bus_id);
+  BenchDevice d = {NULL, 0, resource, ctx->config->benchmark_verify};
+
+  res->verified = benchmark_verify(&d, res);
+  benchmark_report_verify(res);
+  if (!res->verified)
+    return 0;
+  if (!benchmark_measure(ctx, &d, seconds, res))
+  {
+    res->verified = 0;
+    printf("  [FAIL] %s: %s\n", res->name, res->error);
+    return 0;
+  }
+  benchmark_print_rate(res);
   return 1;
 }
 
@@ -1078,7 +1335,7 @@ static void *benchmark_cpu_worker(void *arg)
 {
   BenchCpuThread *t = (BenchCpuThread *)arg;
   State state;
-  benchmark_make_job(&state);
+  benchmark_make_job(&state, 0);
   uint8_t out[DOMAIN_HASH_SIZE];
   state.Nonce = t->first_nonce;
   while (!*t->stop && t->ctx->running)
@@ -1090,16 +1347,21 @@ static void *benchmark_cpu_worker(void *arg)
   return NULL;
 }
 
-static void benchmark_cpu(StratumContext *ctx, int threads, int seconds)
+static void benchmark_cpu(StratumContext *ctx, int threads, int seconds, BenchResult *res)
 {
   if (threads < 1)
     threads = 1;
+  res->backend = "cpu";
+  res->bus = -1;
+  res->verified = -1;
   pthread_t *ids = calloc((size_t)threads, sizeof(pthread_t));
   BenchCpuThread *work = calloc((size_t)threads, sizeof(BenchCpuThread));
   if (!ids || !work)
   {
     free(ids);
     free(work);
+    snprintf(res->name, sizeof(res->name), "CPU");
+    snprintf(res->error, sizeof(res->error), "out of memory");
     printf("  CPU benchmark: out of memory\n");
     return;
   }
@@ -1124,37 +1386,94 @@ static void benchmark_cpu(StratumContext *ctx, int threads, int seconds)
     pthread_join(ids[i], NULL);
     hashes += work[i].hashes;
   }
-  char name[64];
-  snprintf(name, sizeof(name), "CPU (%d threads)", started);
-  benchmark_print_rate(name, hashes, mining_now_ms() - start);
+  snprintf(res->name, sizeof(res->name), "CPU (%d threads)", started);
+  res->hashes = hashes;
+  res->seconds = (mining_now_ms() - start) / 1000.0;
+  res->hashrate = res->seconds > 0 ? hashes / res->seconds : 0.0;
+  benchmark_print_rate(res);
   free(ids);
   free(work);
 }
 
-int run_hoohash_benchmark(StratumContext *ctx, int seconds)
+static void benchmark_write_json(StratumContext *ctx, const char *path, int seconds,
+                                 const BenchResult *results, int count, int failures)
+{
+  struct HoominerConfig *cfg = ctx->config;
+  json_object *root = json_object_new_object();
+  json_object_object_add(root, "seconds_per_device", json_object_new_int(seconds));
+  json_object_object_add(root, "warmup_seconds", json_object_new_double(benchmark_warmup_ms(seconds) / 1000.0));
+  json_object_object_add(root, "opencl_kernel",
+                         json_object_new_string(cfg->opencl_kernel_path ? cfg->opencl_kernel_path : "embedded"));
+  json_object_object_add(root, "opencl_build_options",
+                         cfg->build_options ? json_object_new_string(cfg->build_options) : NULL);
+  json_object_object_add(root, "opencl_optimization_level", json_object_new_int(cfg->opencl_optimization_level));
+  json_object_object_add(root, "gpu_batch_ms", json_object_new_int(cfg->gpu_batch_ms));
+  json_object_object_add(root, "failures", json_object_new_int(failures));
+
+  json_object *devices = json_object_new_array();
+  for (int i = 0; i < count; i++)
+  {
+    const BenchResult *r = &results[i];
+    json_object *d = json_object_new_object();
+    json_object_object_add(d, "backend", json_object_new_string(r->backend ? r->backend : "unknown"));
+    json_object_object_add(d, "name", json_object_new_string(r->name));
+    json_object_object_add(d, "bus", json_object_new_int(r->bus));
+    json_object_object_add(d, "verified", r->verified < 0 ? NULL : json_object_new_boolean(r->verified));
+    json_object_object_add(d, "checks", json_object_new_int(r->checks));
+    json_object_object_add(d, "verify_seconds", json_object_new_double(r->verify_seconds));
+    json_object_object_add(d, "hashes", json_object_new_int64((int64_t)r->hashes));
+    json_object_object_add(d, "seconds", json_object_new_double(r->seconds));
+    json_object_object_add(d, "hashrate", json_object_new_double(r->hashrate));
+    json_object_object_add(d, "batch", json_object_new_int64((int64_t)r->batch));
+    json_object_object_add(d, "local", json_object_new_int64((int64_t)r->local));
+    json_object_object_add(d, "launches", json_object_new_int64((int64_t)r->launches));
+    json_object_object_add(d, "error", r->error[0] ? json_object_new_string(r->error) : NULL);
+    json_object_array_add(devices, d);
+  }
+  json_object_object_add(root, "devices", devices);
+
+  if (json_object_to_file_ext(path, root, JSON_C_TO_STRING_PRETTY) != 0)
+    fprintf(stderr, "Failed to write benchmark results to %s\n", path);
+  json_object_put(root);
+}
+
+int run_hoohash_benchmark(StratumContext *ctx, int seconds, const char *json_path)
 {
   if (seconds < 1)
     seconds = 1;
   ctx->running = true;
-  printf("\nHoohash benchmark: %d s per device, offline synthetic job.\n", seconds);
+  printf("\nHoohash benchmark: %d s per device (+%.1f s warm-up on GPUs), offline synthetic job.\n",
+         seconds, benchmark_warmup_ms(seconds) / 1000.0);
   printf("Each GPU is first checked against the CPU reference implementation.\n\n");
+
+  int capacity = (int)ctx->opencl_device_count + (int)ctx->cuda_device_count + 1;
+  BenchResult *results = calloc((size_t)capacity, sizeof(BenchResult));
+  if (!results)
+  {
+    printf("  Benchmark: out of memory\n");
+    return 1;
+  }
 
   int failures = 0, devices = 0;
   if (!ctx->config->disable_gpu)
   {
     for (cl_uint i = 0; i < ctx->opencl_device_count && ctx->running; i++, devices++)
-      failures += !benchmark_opencl(ctx, &ctx->opencl_resources[i], seconds);
+      failures += !benchmark_opencl(ctx, &ctx->opencl_resources[i], seconds, &results[devices]);
     for (unsigned int i = 0; i < ctx->cuda_device_count && ctx->running; i++, devices++)
-      failures += !benchmark_cuda(ctx, &ctx->cuda_resources[i], seconds);
+      failures += !benchmark_cuda(ctx, &ctx->cuda_resources[i], seconds, &results[devices]);
   }
   if (!ctx->config->disable_cpu && ctx->running)
   {
-    benchmark_cpu(ctx, ctx->ms->num_cpu_threads, seconds);
+    benchmark_cpu(ctx, ctx->ms->num_cpu_threads, seconds, &results[devices]);
     devices++;
   }
 
   if (devices == 0)
     printf("  No devices to benchmark.\n");
+  if (json_path)
+    benchmark_write_json(ctx, json_path, seconds, results, devices, failures);
+  free(results);
+
   if (failures > 0)
   {
     printf("\n%d device(s) FAILED verification. Do not mine with them until fixed: their shares would be rejected.\n", failures);

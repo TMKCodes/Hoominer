@@ -179,7 +179,8 @@ uint64_t mining_autotune_batch(uint64_t current, uint64_t granularity, uint64_t 
 void process_stratum_message(json_object *message, StratumContext *ctx, MiningState *ms);
 
 /* Offline Hoohash benchmark: verifies every GPU against the CPU reference and
- * measures hashrate per device. Returns 0 when all devices verified. */
-int run_hoohash_benchmark(StratumContext *ctx, int seconds);
+ * measures hashrate per device. When json_path is set, the results are also
+ * written there as JSON (see tools/bench.py). Returns 0 when all devices verified. */
+int run_hoohash_benchmark(StratumContext *ctx, int seconds, const char *json_path);
 
 #endif
