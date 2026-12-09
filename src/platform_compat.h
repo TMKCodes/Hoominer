@@ -35,6 +35,12 @@ static inline int malloc_trim(size_t pad)
     return 1; // Always succeed, no-op on Windows
 }
 
+// Seconds since an arbitrary fixed point; unaffected by wall clock changes.
+static inline double monotonic_seconds(void)
+{
+    return (double)GetTickCount64() / 1000.0;
+}
+
 static inline void get_exe_dir(char *buf, size_t buflen)
 {
     DWORD n = GetModuleFileNameA(NULL, buf, (DWORD)buflen);
@@ -69,6 +75,14 @@ static inline void sleep_ms(unsigned int ms)
 }
 
 static inline void socket_close_portable(int s) { close(s); }
+
+// Seconds since an arbitrary fixed point; unaffected by wall clock changes.
+static inline double monotonic_seconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
 
 static inline void winsock_init_once(void) { (void)0; }
 

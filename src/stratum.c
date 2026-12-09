@@ -108,9 +108,11 @@ int init_ssl_connection(StratumContext *ctx)
   return 0;
 }
 
-int start_stratum_connection(StratumContext *ctx, HoominerConfig *config)
+int start_stratum_connection(StratumContext *ctx, HoominerConfig *config, const char *username)
 {
   winsock_init_once();
+  // Mining threads submit shares as ctx->worker; it must match the authorized user.
+  ctx->worker = username;
   if (config->stratum_urls_num > 0)
   {
     printf("Stratum URLs:\n");
@@ -151,7 +153,7 @@ int start_stratum_connection(StratumContext *ctx, HoominerConfig *config)
   }
 
   if (stratum_subscribe(ctx->sockfd, ctx, stratumConfig->ssl_enabled ? ctx->ssl : NULL) < 0 ||
-      stratum_authenticate(ctx->sockfd, config->username, config->password, stratumConfig->ssl_enabled ? ctx->ssl : NULL) < 0)
+      stratum_authenticate(ctx->sockfd, username, config->password,stratumConfig->ssl_enabled ? ctx->ssl : NULL) < 0)
   {
     printf("Stratum initialization failed.\n");
     if (ctx->ssl)

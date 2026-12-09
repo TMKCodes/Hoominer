@@ -51,6 +51,7 @@ The benchmark runs offline. It checks every GPU's hashes against the CPU referen
 - **Devices.** A GPU that cannot mine, for example one without double precision support, a failed kernel build or a missing CUDA kernel, is skipped with a message. The remaining devices keep mining.
 - **CUDA kernels.** For each NVIDIA GPU the miner loads `cubins/hoohash_sm_XY.cubin` for its exact compute capability. If there is none, it tries an older cubin of the same major version, then `cubins/hoohash.ptx`, which the driver compiles on first start.
 - **Connection.** When the pool drops or cannot be reached, the miner moves on to the next configured pool. After every pool has failed in a row, it waits 2, 4, 8 … up to 60 seconds between rounds. It never exits on its own.
+- **Developer fee.** 1% of mining time goes to the developer: Hoohash to `hoosat:qzemxtcz54tvjcd5pwvh8d494997k762md4t8q9aw3kxjy4qjtmtsqtdlw3gh`, PEPEPOW to `PQiPkLJF4qe3DEPK71HCvt1D6gQNi24GFf`. After every 198 minutes of mining, the miner reconnects to the same pool with that address for 2 minutes, then switches back. The console shows `Developer fee:` lines when it switches. Shares found during these 2 minutes are counted in the statistics.
 - **Statistics.** Every 10 seconds the console shows per-device hashrate (10-second average), accepted, stale and rejected shares, a total row and uptime.
 
 ## HTTP API

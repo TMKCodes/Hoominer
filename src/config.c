@@ -222,6 +222,7 @@ void show_config(char **argv)
   printf("--opencl-reset-interval <seconds>\tReset OpenCL context and recompile kernel every N seconds (default 0 = never).\n");
   printf("--disable-cuda\t\t\t\tDisable CUDA mining.\n");
   printf("--debug\t\t\t\t\tMore information displayed.\n");
+  printf("\nDeveloper fee: 1%% of mining time (2 minutes after every 198 minutes) is mined to the developer address on the same pool.\n");
   printf("\nCPU parameters: \n");
   printf("--cpu-threads <thread-count>\t\tSelect how many CPU threads to create.\n");
   printf("\nGPU parameters: \n");

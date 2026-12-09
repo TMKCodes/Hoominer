@@ -82,7 +82,7 @@ struct StratumContext
 
 StratumContext *init_stratum_context();
 void *stratum_receive_thread(void *arg);
-int start_stratum_connection(StratumContext *ctx, HoominerConfig *config);
+int start_stratum_connection(StratumContext *ctx, HoominerConfig *config, const char *username);
 int stratum_subscribe(int sockfd, StratumContext *ctx, SSL *ssl);
 int stratum_authenticate(int sockfd, const char *username, const char *password, SSL *ssl);
 int connect_to_stratum_server(const char *hostname, int port);

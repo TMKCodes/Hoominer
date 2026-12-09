@@ -71,6 +71,26 @@ int get_cpu_threads()
 
 #define HASH_SIZE 32
 
+/*
+ * Developer fee: DEVFEE_PERCENT of mining time goes to the developer address
+ * of the mined coin (DEVFEE_ADDRESS_HOOHASH or DEVFEE_ADDRESS_PEPEPOW).
+ * The miner keeps a balance of time mined for the user and for the developer.
+ * Once the developer is owed DEVFEE_SESSION_SECONDS, it reconnects to the
+ * user's current pool as the developer address, mines off the balance, and
+ * switches back. Sessions are long enough for pool vardiff to settle and short
+ * enough not to be noticed: 2 minutes after every 198 minutes at 1%.
+ */
+#define DEVFEE_PERCENT 1.0
+#define DEVFEE_ADDRESS_HOOHASH "hoosat:qzemxtcz54tvjcd5pwvh8d494997k762md4t8q9aw3kxjy4qjtmtsqtdlw3gh"
+#define DEVFEE_ADDRESS_PEPEPOW "PQiPkLJF4qe3DEPK71HCvt1D6gQNi24GFf"
+#define DEVFEE_SESSION_SECONDS 120.0
+#define DEVFEE_RETRY_SECONDS 600.0 // after a developer session fails
+
+static double devfee_owed_seconds(double user_seconds, double dev_seconds)
+{
+  return user_seconds * DEVFEE_PERCENT / (100.0 - DEVFEE_PERCENT) - dev_seconds;
+}
+
 char *exe_path = NULL;
 StratumContext *ctx = NULL;
 
@@ -107,7 +127,9 @@ static void cleanup_stratum_connection(StratumContext *ctx)
       }
       free(ctx->ms->mining_cpu_threads);
       ctx->ms->mining_cpu_threads = NULL;
-      ctx->ms->num_cpu_threads = 0;
+      // Keep num_cpu_threads: it is the configured thread count, and
+      // start_mining_threads() uses it on the next connection. (GPU thread
+      // counts are rebuilt from the device counts there.)
     }
     if (ctx->ms->mining_opencl_threads)
     {
@@ -758,20 +780,93 @@ int main(int argc, char **argv)
   int reconnect_delay_ms = RECONNECT_MIN_DELAY_MS;
   int failed_attempts = 0;
 
+  // Developer fee state, see DEVFEE_* above. Each coin has its own address;
+  // an algorithm without one pays no fee.
+  const char *devfee_address = NULL;
+  if (strcmp(config->algorithm, "hoohash") == 0)
+    devfee_address = DEVFEE_ADDRESS_HOOHASH;
+  else if (strcmp(config->algorithm, "pepepow") == 0)
+    devfee_address = DEVFEE_ADDRESS_PEPEPOW;
+  const bool devfee_enabled = devfee_address != NULL;
+  double user_seconds = 0.0; // time mined for the user
+  double dev_seconds = 0.0;  // time mined for the developer
+  double dev_retry_at = 0.0; // after a failed developer session, wait until this monotonic time
+  int user_pool_index = 0;   // pool of the last successful user connection
+  bool dev_session = false;
+
+  if (devfee_enabled)
+    printf("Developer fee: %.0f%% of mining time (%.0f s after every %.0f min of mining) goes to %s\n",
+           DEVFEE_PERCENT, DEVFEE_SESSION_SECONDS,
+           DEVFEE_SESSION_SECONDS * (100.0 - DEVFEE_PERCENT) / DEVFEE_PERCENT / 60.0, devfee_address);
+
   while (true)
   {
     ctx->running = true;
+    // A developer session mines on the pool the user was last mining on.
+    if (dev_session)
+      ctx->current_stratum_index = user_pool_index;
+    const int pool_index = ctx->current_stratum_index % config->stratum_urls_num;
+    const char *username = dev_session ? devfee_address : config->username;
+    // A developer session pays off the whole balance owed (at least one session).
+    const double dev_target = dev_session ? devfee_owed_seconds(user_seconds, dev_seconds) : 0.0;
     time_t connected_at = time(NULL);
-    if (start_stratum_connection(ctx, config) == 0)
+    double mined = 0.0;     // seconds this connection was mining
+    bool switching = false; // planned switch between user and developer mining
+
+    if (start_stratum_connection(ctx, config, username) == 0)
     {
-      // Run until disconnection
+      if (!dev_session)
+        user_pool_index = pool_index;
+      const double started = monotonic_seconds();
+      // Run until disconnection or until it is time to switch.
       while (ctx->running)
       {
         sleep_ms(100); // Check running status periodically
+        if (!devfee_enabled)
+          continue;
+        mined = monotonic_seconds() - started;
+        bool switch_now = dev_session
+                              ? mined >= dev_target
+                              : devfee_owed_seconds(user_seconds + mined, dev_seconds) >= DEVFEE_SESSION_SECONDS &&
+                                    monotonic_seconds() >= dev_retry_at;
+        if (switch_now)
+        {
+          switching = true;
+          ctx->running = false;
+        }
       }
-      printf("Disconnected from stratum server.\n");
+      mined = monotonic_seconds() - started;
+      if (!switching)
+        printf("Disconnected from stratum server.\n");
     }
     cleanup_stratum_connection(ctx);
+
+    if (dev_session)
+    {
+      dev_seconds += mined;
+      dev_session = false;
+      if (switching)
+      {
+        printf("Developer fee: done, mining for %s again.\n", config->username);
+      }
+      else
+      {
+        printf("Developer fee: session ended early, retrying in %.0f minutes.\n", DEVFEE_RETRY_SECONDS / 60.0);
+        dev_retry_at = monotonic_seconds() + DEVFEE_RETRY_SECONDS;
+      }
+      // Straight back to the user's pool; this is not a failure of that pool.
+      ctx->current_stratum_index = user_pool_index;
+      continue;
+    }
+
+    user_seconds += mined;
+    if (switching)
+    {
+      printf("Developer fee: mining %.0f s for the developer (%.0f%%).\n",
+             devfee_owed_seconds(user_seconds, dev_seconds), DEVFEE_PERCENT);
+      dev_session = true;
+      continue;
+    }
 
     if (time(NULL) - connected_at >= RECONNECT_STABLE_SECONDS)
     {
