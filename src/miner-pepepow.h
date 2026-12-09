@@ -30,7 +30,7 @@ int pepepow_build_job(QueuedJob *job,
  * extranonce2_len - length of extranonce2 in bytes
  * ntime           - 4-byte ntime field from the job
  */
-int submit_pepepow_solution(int sockfd, const char *worker, const char *job_id,
+int submit_pepepow_solution(const char *worker, const char *job_id,
                             uint32_t nonce,
                             const uint8_t *extranonce2, int extranonce2_len,
                             const uint8_t *ntime,

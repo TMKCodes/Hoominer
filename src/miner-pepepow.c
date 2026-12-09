@@ -213,7 +213,7 @@ static void hoohashv110_compute(double mat[64][64],
  *
  * nonce is submitted as LE-bytes-as-hex (e.g. nonce=0xf803c995 → "95c903f8")
  * -------------------------------------------------------------------------*/
-int submit_pepepow_solution(int sockfd, const char *worker, const char *job_id,
+int submit_pepepow_solution(const char *worker, const char *job_id,
                             uint32_t nonce,
                             const uint8_t *extranonce2, int extranonce2_len,
                             const uint8_t *ntime,
@@ -255,9 +255,13 @@ int submit_pepepow_solution(int sockfd, const char *worker, const char *job_id,
     return -1;
   }
 
-  int ret = send(sockfd, buf, (size_t)written, 0);
+  if (stratum_send(ctx, buf, (size_t)written) != 0)
+  {
+    fprintf(stderr, "submit_pepepow_solution: failed to send share to pool\n");
+    return -1;
+  }
   enqueue_int_fifo(&ctx->mining_submit_fifo, reporting_index);
-  return ret < 0 ? -1 : 0;
+  return 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -279,14 +283,20 @@ void *mining_cpu_thread_pepepow(void *arg)
   int reporting_index = 0;
   ReportingDevice *cpu_reporting_device = ctx->hd->devices[reporting_index];
 
-  uint32_t nonce = (uint32_t)thread_index;
   const uint32_t step = (uint32_t)ms->num_cpu_threads;
+  uint8_t target[DOMAIN_HASH_SIZE];
+  unsigned int target_gen = 0;
+  NonceRegion region = {0};
+  int have_region = 0;
+  uint64_t pos = 0;
 
   while (ctx->running)
   {
     QueuedJob current_job = {0};
+    unsigned int job_gen = 0;
 
     pthread_mutex_lock(&ms->job_queue.queue_mutex);
+    job_gen = ms->job_generation;
     int job_available = (ms->job_queue.head != ms->job_queue.tail);
     if (job_available)
     {
@@ -309,7 +319,7 @@ void *mining_cpu_thread_pepepow(void *arg)
     }
     pthread_mutex_unlock(&ms->job_queue.queue_mutex);
 
-    if (!job_available)
+    if (!job_available || !mining_snapshot_target(ms, target, &target_gen))
     {
       sleep_ms(100);
       continue;
@@ -338,30 +348,24 @@ void *mining_cpu_thread_pepepow(void *arg)
     }
 
     int nonces_processed = 0;
+    unsigned int unflushed = 0;
+    /* Continue from the previous position rather than restarting per job, so
+     * a re-sent job never rehashes already-submitted nonces. CPU threads
+     * interleave inside the CPU's region. */
+    mining_nonce_follow(&region, &have_region, &pos, mining_nonce_region32(ctx, reporting_index),
+                        (uint64_t)thread_index);
 
-    while (ctx->running)
+    /* No locks in the hot loop: a new job or difficulty bumps a generation counter. */
+    while (ctx->running && ms->job_generation == job_gen)
     {
-      /* Check that this is still the latest job. */
-      pthread_mutex_lock(&ms->job_queue.queue_mutex);
-      int job_valid = 0;
-      int tail_idx  = (ms->job_queue.tail - 1 + JOB_QUEUE_SIZE) % JOB_QUEUE_SIZE;
-      if (ms->job_queue.head != ms->job_queue.tail &&
-          ms->job_queue.jobs[tail_idx].job_id &&
-          strcmp(ms->job_queue.jobs[tail_idx].job_id, current_job_id) == 0 &&
-          ms->job_queue.jobs[tail_idx].running &&
-          !ms->job_queue.jobs[tail_idx].completed)
-      {
-        job_valid = 1;
-      }
-      pthread_mutex_unlock(&ms->job_queue.queue_mutex);
-
-      if (!job_valid)
-        break;
+      if (ms->target_generation != target_gen)
+        mining_snapshot_target(ms, target, &target_gen);
 
       /*
        * Write nonce as big-endian at offset 76, matching reference miner's
        * be32enc(&endiandata[19], nonce).
        */
+      const uint32_t nonce = (uint32_t)(region.base + pos);
       uint8_t hdr[PEPEPOW_HEADER_SIZE];
       memcpy(hdr, hdr_template, PEPEPOW_HEADER_SIZE);
       be32enc(hdr + PEPEPOW_NONCE_OFFSET, nonce);
@@ -369,29 +373,34 @@ void *mining_cpu_thread_pepepow(void *arg)
       uint8_t result[DOMAIN_HASH_SIZE];
       hoohashv110_compute(mat, hdr, result);
 
-      pthread_mutex_lock(&ctx->hd->hashrate_mutex);
-      cpu_reporting_device->nonces_processed++;
       nonces_processed++;
-      pthread_mutex_unlock(&ctx->hd->hashrate_mutex);
+      if (++unflushed >= 64)
+      {
+        pthread_mutex_lock(&ctx->hd->hashrate_mutex);
+        cpu_reporting_device->nonces_processed += unflushed;
+        pthread_mutex_unlock(&ctx->hd->hashrate_mutex);
+        unflushed = 0;
+      }
 
-      pthread_mutex_lock(&ms->target_mutex);
-      int meets_target = compare_target(result, ms->global_target, DOMAIN_HASH_SIZE);
-      pthread_mutex_unlock(&ms->target_mutex);
-
-      if (meets_target <= 0)
+      if (compare_target(result, target, DOMAIN_HASH_SIZE) <= 0)
       {
         if (ctx->config->debug == 1)
           printf("PEPEPOW: submitting solution for job %s nonce=0x%08x\n",
                  current_job_id, nonce);
-        submit_pepepow_solution(ctx->sockfd, ctx->worker, current_job_id,
+        submit_pepepow_solution(ctx->worker, current_job_id,
                                 nonce, job_extranonce2, job_extranonce2_len,
                                 job_ntime, ms, ctx, reporting_index);
         /* Do not break — continue mining the same job (submit multiple shares
          * like a standard Bitcoin stratum miner does). */
       }
 
-      nonce += step;
+      pos += step;
+      if (pos >= region.size)
+        pos = (uint64_t)thread_index % region.size; /* wrap inside the CPU's region */
     }
+    pthread_mutex_lock(&ctx->hd->hashrate_mutex);
+    cpu_reporting_device->nonces_processed += unflushed;
+    pthread_mutex_unlock(&ctx->hd->hashrate_mutex);
 
     if (ctx->config->debug == 1)
     {
@@ -571,11 +580,11 @@ void *mining_opencl_thread_pepepow(void *arg)
   cl_ulong local_work_size  = ctx->opencl_resources[thread_index].max_work_group_size;
   cl_ulong global_work_size = ctx->opencl_resources[thread_index].max_global_work_size;
   time_t last_opencl_reset  = time(NULL);
-
-  /* Partition the 32-bit nonce space evenly across GPU devices. */
-  int num_devices = ms->num_opencl_threads > 0 ? ms->num_opencl_threads : 1;
-  uint32_t nonce_stride = (uint32_t)(0x100000000ULL / (uint64_t)num_devices);
-  uint32_t start_nonce32 = (uint32_t)thread_index * nonce_stride;
+  uint8_t local_target[DOMAIN_HASH_SIZE];
+  unsigned int target_gen = 0;
+  NonceRegion region = {0};
+  int have_region = 0;
+  uint64_t pos = 0;
 
   int reporting_index = ctx->cpu_device_count + thread_index;
   if (reporting_index >= ctx->hd->device_count)
@@ -590,7 +599,9 @@ void *mining_opencl_thread_pepepow(void *arg)
   {
     /* Fetch the latest job from the queue. */
     QueuedJob current_job = {0};
+    unsigned int job_gen = 0;
     pthread_mutex_lock(&ms->job_queue.queue_mutex);
+    job_gen = ms->job_generation;
     int job_available = (ms->job_queue.head != ms->job_queue.tail);
     if (job_available)
     {
@@ -613,7 +624,7 @@ void *mining_opencl_thread_pepepow(void *arg)
     }
     pthread_mutex_unlock(&ms->job_queue.queue_mutex);
 
-    if (!job_available)
+    if (!job_available || !mining_snapshot_target(ms, local_target, &target_gen))
     {
       sleep_ms(100);
       continue;
@@ -634,25 +645,12 @@ void *mining_opencl_thread_pepepow(void *arg)
       job_extranonce2_len = (int)sizeof(job_extranonce2);
     memcpy(job_extranonce2, current_job.extranonce2, job_extranonce2_len);
 
-    while (ctx->running)
+    /* Continue from the previous position in this device's 32-bit region (the
+     * CPU owns slot 0 when enabled, so it never overlaps a GPU). */
+    mining_nonce_follow(&region, &have_region, &pos, mining_nonce_region32(ctx, reporting_index), 0);
+
+    while (ctx->running && ms->job_generation == job_gen)
     {
-      /* Check that this is still the latest job. */
-      pthread_mutex_lock(&ms->job_queue.queue_mutex);
-      int job_valid = 0;
-      int tail_idx  = (ms->job_queue.tail - 1 + JOB_QUEUE_SIZE) % JOB_QUEUE_SIZE;
-      if (ms->job_queue.head != ms->job_queue.tail &&
-          ms->job_queue.jobs[tail_idx].job_id &&
-          strcmp(ms->job_queue.jobs[tail_idx].job_id, current_job_id) == 0 &&
-          ms->job_queue.jobs[tail_idx].running &&
-          !ms->job_queue.jobs[tail_idx].completed)
-      {
-        job_valid = 1;
-      }
-      pthread_mutex_unlock(&ms->job_queue.queue_mutex);
-
-      if (!job_valid)
-        break;
-
       if (ctx->config->opencl_reset_interval > 0 &&
           time(NULL) - last_opencl_reset >= ctx->config->opencl_reset_interval)
       {
@@ -673,16 +671,17 @@ void *mining_opencl_thread_pepepow(void *arg)
         last_opencl_reset = time(NULL);
       }
 
-      pthread_mutex_lock(&ms->target_mutex);
-      uint8_t local_target[DOMAIN_HASH_SIZE];
-      memcpy(local_target, ms->global_target, DOMAIN_HASH_SIZE);
-      pthread_mutex_unlock(&ms->target_mutex);
+      if (ms->target_generation != target_gen)
+        mining_snapshot_target(ms, local_target, &target_gen);
 
+      uint32_t start_nonce32 = (uint32_t)mining_nonce_take(&region, &pos, global_work_size);
       OpenCLResult result = {0};
+      double launch_start = mining_now_ms();
       cl_int status = run_opencl_pepepow_kernel(&ctx->opencl_resources[thread_index],
                                                 global_work_size, local_work_size,
                                                 hdr_template, local_target, mat,
                                                 (cl_ulong)start_nonce32, &result);
+      double launch_ms = mining_now_ms() - launch_start;
 
 #ifndef _WIN32
       if (++trim_counter >= 1000)
@@ -692,13 +691,9 @@ void *mining_opencl_thread_pepepow(void *arg)
       }
 #endif
 
-      pthread_mutex_lock(&ctx->hd->hashrate_mutex);
-      opencl_reporting_device->nonces_processed += global_work_size;
-      pthread_mutex_unlock(&ctx->hd->hashrate_mutex);
-
       if (status != CL_SUCCESS)
       {
-        if (status == -54)
+        if (status == CL_INVALID_WORK_GROUP_SIZE && local_work_size > 1)
         {
           fprintf(stderr, "PEPEPOW device %d: CL_INVALID_WORK_GROUP_SIZE; halving local work size\n",
                   thread_index);
@@ -709,23 +704,22 @@ void *mining_opencl_thread_pepepow(void *arg)
           fprintf(stderr, "PEPEPOW device %d: kernel execution failed: %d\n",
                   thread_index, status);
         }
-        start_nonce32 += (uint32_t)global_work_size;
         break;
       }
 
+      pthread_mutex_lock(&ctx->hd->hashrate_mutex);
+      opencl_reporting_device->nonces_processed += global_work_size;
+      pthread_mutex_unlock(&ctx->hd->hashrate_mutex);
+
       if (result.nonce != 0)
       {
-        pthread_mutex_lock(&ms->target_mutex);
-        int meets_target = compare_target(result.hash, ms->global_target, DOMAIN_HASH_SIZE);
-        pthread_mutex_unlock(&ms->target_mutex);
-
-        if (meets_target <= 0)
+        if (compare_target(result.hash, local_target, DOMAIN_HASH_SIZE) <= 0)
         {
           uint32_t winning_nonce = (uint32_t)result.nonce;
           if (ctx->config->debug == 1)
             printf("PEPEPOW GPU solution found: job=%s nonce=0x%08x\n",
                    current_job_id, winning_nonce);
-          submit_pepepow_solution(ctx->sockfd, ctx->worker, current_job_id,
+          submit_pepepow_solution(ctx->worker, current_job_id,
                                   winning_nonce, job_extranonce2, job_extranonce2_len,
                                   job_ntime, ms, ctx, reporting_index);
           /* Do not break — continue mining the same job (Bitcoin stratum allows
@@ -733,9 +727,11 @@ void *mining_opencl_thread_pepepow(void *arg)
         }
       }
 
-      start_nonce32 += (uint32_t)global_work_size;
+      /* Stay well inside the 32-bit nonce space per device. */
+      global_work_size = mining_autotune_batch(global_work_size, local_work_size,
+                                               (uint64_t)1 << 28, launch_ms,
+                                               ctx->config->gpu_batch_ms);
     }
-    current_job.running = 0;
   }
 
   free(current_job_id);

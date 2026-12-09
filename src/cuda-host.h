@@ -59,6 +59,17 @@ extern "C"
     int usegpu;
     CudaResult *result;
     uint64_t *nonces_processed;
+
+    // Host-side copies of what is on the device; inputs are only re-uploaded
+    // when they change (new job or new difficulty).
+    unsigned char cache_header[DOMAIN_HASH_SIZE];
+    int cache_header_valid;
+    int64_t cache_timestamp;
+    int cache_timestamp_valid;
+    unsigned char cache_target[DOMAIN_HASH_SIZE];
+    int cache_target_valid;
+    double cache_matrix[64 * 64];
+    int cache_matrix_valid;
   };
 
   // Function declarations

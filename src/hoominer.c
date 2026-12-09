@@ -7,6 +7,7 @@
 #include <libgen.h>
 #endif
 #include <time.h> // Added for time tracking
+#include <inttypes.h>
 #include <blake3.h>
 #include "config.h"
 #include "opencl-host.h"
@@ -239,7 +240,7 @@ static void self_test_from_main_vectors(void)
     CalculateProofOfWorkValue(&state, result);
     printf("[self-test] Vector1 PrevHeader: ");
     print_hex("", PrevHeader, DOMAIN_HASH_SIZE);
-    printf("[self-test] Vector1 Timestamp: %lu, Nonce: %lu\n", state.Timestamp, state.Nonce);
+    printf("[self-test] Vector1 Timestamp: %" PRId64 ", Nonce: %" PRIu64 "\n", state.Timestamp, state.Nonce);
     printf("[self-test] Vector1 Output: ");
     print_hex("", result, DOMAIN_HASH_SIZE);
   }
@@ -259,7 +260,7 @@ static void self_test_from_main_vectors(void)
     CalculateProofOfWorkValue(&state, result);
     printf("[self-test] Vector2 PrevHeader: ");
     print_hex("", PrevHeader, DOMAIN_HASH_SIZE);
-    printf("[self-test] Vector2 Timestamp: %lu, Nonce: %lu\n", state.Timestamp, state.Nonce);
+    printf("[self-test] Vector2 Timestamp: %" PRId64 ", Nonce: %" PRIu64 "\n", state.Timestamp, state.Nonce);
     printf("[self-test] Vector2 Output: ");
     print_hex("", result, DOMAIN_HASH_SIZE);
   }
@@ -391,30 +392,7 @@ void cleanup(int sig)
   if (ctx->opencl_resources)
   {
     for (cl_uint i = 0; i < ctx->opencl_device_count; i++)
-    {
-      if (ctx->opencl_resources[i].previous_header_buf)
-        clReleaseMemObject(ctx->opencl_resources[i].previous_header_buf);
-      if (ctx->opencl_resources[i].timestamp_buf)
-        clReleaseMemObject(ctx->opencl_resources[i].timestamp_buf);
-      if (ctx->opencl_resources[i].matrix_buf)
-        clReleaseMemObject(ctx->opencl_resources[i].matrix_buf);
-      if (ctx->opencl_resources[i].target_buf)
-        clReleaseMemObject(ctx->opencl_resources[i].target_buf);
-      if (ctx->opencl_resources[i].result_buf)
-        clReleaseMemObject(ctx->opencl_resources[i].result_buf);
-      if (ctx->opencl_resources[i].pepepow_header_buf)
-        clReleaseMemObject(ctx->opencl_resources[i].pepepow_header_buf);
-      if (ctx->opencl_resources[i].random_state_buf)
-        clReleaseMemObject(ctx->opencl_resources[i].random_state_buf);
-      if (ctx->opencl_resources[i].kernel)
-        clReleaseKernel(ctx->opencl_resources[i].kernel);
-      if (ctx->opencl_resources[i].program)
-        clReleaseProgram(ctx->opencl_resources[i].program);
-      if (ctx->opencl_resources[i].queue)
-        clReleaseCommandQueue(ctx->opencl_resources[i].queue);
-      if (ctx->opencl_resources[i].context)
-        clReleaseContext(ctx->opencl_resources[i].context);
-    }
+      cleanup_opencl_resources(&ctx->opencl_resources[i]);
     free(ctx->opencl_resources);
     ctx->opencl_resources = NULL;
     ctx->opencl_device_count = 0;
@@ -471,6 +449,53 @@ void cleanup(int sig)
   exit(sig == SIGINT || sig == SIGTERM ? EXIT_FAILURE : EXIT_SUCCESS);
 }
 
+/*
+ * Load the best available CUDA kernel image for a device:
+ *   1. cubins/hoohash_sm_XY.cubin for the exact compute capability,
+ *   2. a cubin for the same major and a lower minor (SASS is forward
+ *      compatible within a major version, e.g. sm_86 runs on sm_89),
+ *   3. cubins/hoohash.ptx, JIT-compiled by the driver (any newer GPU).
+ */
+static bool load_best_cuda_kernel(StratumContext *ctx, CudaResources *resource, const char *exe_dir)
+{
+  const int major = resource->device_prop.major;
+  const int minor = resource->device_prop.minor;
+  char path[1024];
+
+  for (int m = minor; m >= 0; m--)
+  {
+    snprintf(path, sizeof(path), "%s/cubins/hoohash_sm_%d%d.cubin", exe_dir, major, m);
+    FILE *f = fopen(path, "rb");
+    if (!f)
+      continue;
+    fclose(f);
+    if (m != minor)
+      printf("No cubin for sm_%d%d, trying compatible sm_%d%d\n", major, minor, major, m);
+    if (load_cuda_kernel_binary(resource, path, "Hoohash_hash", ctx->config->gpu_work_multiplier))
+    {
+      printf("Loaded CUDA Hoohash kernel %s for %s\n", path, resource->device_name);
+      return true;
+    }
+  }
+
+  snprintf(path, sizeof(path), "%s/cubins/hoohash.ptx", exe_dir);
+  FILE *f = fopen(path, "rb");
+  if (f)
+  {
+    fclose(f);
+    printf("JIT-compiling CUDA kernel from %s for sm_%d%d (first start can take a while)\n", path, major, minor);
+    if (load_cuda_kernel_binary(resource, path, "Hoohash_hash", ctx->config->gpu_work_multiplier))
+    {
+      printf("Loaded CUDA Hoohash kernel %s for %s\n", path, resource->device_name);
+      return true;
+    }
+  }
+
+  fprintf(stderr, "No usable CUDA kernel for %s (compute %d.%d) in %s/cubins\n",
+          resource->device_name, major, minor, exe_dir);
+  return false;
+}
+
 int initialize_mining(StratumContext *ctx, const char *username, const char *algorithm, char *exe_dir)
 {
   ctx->worker = username;
@@ -489,36 +514,27 @@ int initialize_mining(StratumContext *ctx, const char *username, const char *alg
       if (ctx->config->list_gpus == false)
       {
         printf("OpenCL devices found: %d\n", ctx->opencl_device_count);
-        if (strcmp(algorithm, "hoohash") == 0)
+        const char *kernel_name = strcmp(algorithm, "pepepow") == 0 ? "Pepepow_hash" : "Hoohash_hash";
+        const char *required_extensions[] = {"cl_khr_fp64"};
+        cl_uint kept = 0;
+        for (cl_uint i = 0; i < ctx->opencl_device_count; i++)
         {
-          for (cl_uint i = 0; i < ctx->opencl_device_count; i++)
+          OpenCLResources *r = &ctx->opencl_resources[i];
+          cl_int compile_kernel_error = compile_opencl_kernel_from_xxd_header(ctx, r, Hoohash_cl, Hoohash_cl_len, kernel_name, required_extensions, 1);
+          if (compile_kernel_error != CL_SUCCESS)
           {
-            const char *required_extensions[] = {"cl_khr_fp64"};
-            size_t num_required_extensions = 1;
-            cl_int compile_kernel_error = compile_opencl_kernel_from_xxd_header(ctx, &ctx->opencl_resources[i], Hoohash_cl, Hoohash_cl_len, "Hoohash_hash", required_extensions, num_required_extensions);
-            if (compile_kernel_error != CL_SUCCESS)
-            {
-              printf("Failed to initialize OpenCL kernels, Error code %d.\n", compile_kernel_error);
-              return -1;
-            }
-            printf("Loaded OpenCL Hoohash kernel for device %u\n", ctx->cpu_device_count + i);
+            // One broken driver/device must not stop the others from mining.
+            fprintf(stderr, "Disabling OpenCL device %s (PCI-BUS-ID: %u): %s kernel failed to build, error %d\n",
+                    r->device_name, r->pci_bus_id, kernel_name, compile_kernel_error);
+            cleanup_opencl_resources(r);
+            continue;
           }
+          printf("Loaded OpenCL %s kernel for %s (PCI-BUS-ID: %u)\n", kernel_name, r->device_name, r->pci_bus_id);
+          if (kept != i)
+            ctx->opencl_resources[kept] = *r;
+          kept++;
         }
-        else if (strcmp(algorithm, "pepepow") == 0)
-        {
-          for (cl_uint i = 0; i < ctx->opencl_device_count; i++)
-          {
-            const char *required_extensions[] = {"cl_khr_fp64"};
-            size_t num_required_extensions = 1;
-            cl_int compile_kernel_error = compile_opencl_kernel_from_xxd_header(ctx, &ctx->opencl_resources[i], Hoohash_cl, Hoohash_cl_len, "Pepepow_hash", required_extensions, num_required_extensions);
-            if (compile_kernel_error != CL_SUCCESS)
-            {
-              printf("Failed to initialize OpenCL Pepepow kernel, Error code %d.\n", compile_kernel_error);
-              return -1;
-            }
-            printf("Loaded OpenCL Pepepow kernel for device %u\n", ctx->cpu_device_count + i);
-          }
-        }
+        ctx->opencl_device_count = kept;
       }
     }
     /* CUDA is not supported for PEPEPOW. */
@@ -530,45 +546,22 @@ int initialize_mining(StratumContext *ctx, const char *username, const char *alg
         printf("CUDA devices found: %d\n", ctx->cuda_device_count);
         if (strcmp(algorithm, "hoohash") == 0)
         {
-          for (cl_uint i = 0; i < ctx->cuda_device_count; i++)
+          unsigned int kept = 0;
+          for (unsigned int i = 0; i < ctx->cuda_device_count; i++)
           {
-            char cubin_filename[128];
-            int major = ctx->cuda_resources[i].device_prop.major;
-            int minor = ctx->cuda_resources[i].device_prop.minor;
-            printf("Device %u: %s, Compute capability %d.%d\n", i, ctx->cuda_resources[i].device_name, major, minor);
-            int arch_code = major * 10 + minor;
-            snprintf(cubin_filename, sizeof(cubin_filename), "%s/cubins/hoohash_sm_%d%d.cubin", exe_dir, major, minor);
-            printf("Looking for cubin file: %s\n", cubin_filename);
-            FILE *file_check = fopen(cubin_filename, "rb");
-            if (!file_check)
+            CudaResources *r = &ctx->cuda_resources[i];
+            printf("CUDA device %u: %s, compute capability %d.%d\n", i, r->device_name, r->device_prop.major, r->device_prop.minor);
+            if (!load_best_cuda_kernel(ctx, r, exe_dir))
             {
-              printf("Error: Cannot open %s: %s\n", cubin_filename, strerror(errno));
-              return -1;
+              fprintf(stderr, "Disabling CUDA device %s (PCI-BUS-ID: %u)\n", r->device_name, r->pci_bus_id);
+              cleanup_cuda_resources(r);
+              continue;
             }
-            fclose(file_check);
-            int supported_archs[] = {50, 52, 60, 61, 70, 75, 80, 86, 89, 90, 100, 110, 120};
-            int supported = 0;
-            for (long unsigned int j = 0; j < sizeof(supported_archs) / sizeof(supported_archs[0]); j++)
-            {
-              if (arch_code == supported_archs[j])
-              {
-                supported = 1;
-                break;
-              }
-            }
-            if (!supported)
-            {
-              printf("Unsupported compute capability %d.%d for device %u\n", major, minor, i);
-              return -1;
-            }
-            bool compile_kernel_error = load_cuda_kernel_binary(&ctx->cuda_resources[i], cubin_filename, "Hoohash_hash", ctx->config->gpu_work_multiplier);
-            if (!compile_kernel_error)
-            {
-              printf("Failed to load CUDA kernel binary %s for device %u\n", cubin_filename, i);
-              return -1;
-            }
-            printf("Loaded CUDA Hoohash kernel %s for device %u\n", cubin_filename, i);
+            if (kept != i)
+              ctx->cuda_resources[kept] = *r;
+            kept++;
           }
+          ctx->cuda_device_count = kept;
         }
       }
     }
@@ -651,11 +644,17 @@ int main(int argc, char **argv)
     }
   }
 
-  if (config->list_gpus == false)
+  if (config->list_gpus == false && config->benchmark == false)
   {
     if (!config->username)
     {
-      printf("--username required.\n");
+      printf("--user required.\n");
+      cleanup(1);
+      return 1;
+    }
+    if (config->stratum_urls_num == 0)
+    {
+      printf("--stratum required, e.g. --stratum stratum+tcp://pool.example.com:5555\n");
       cleanup(1);
       return 1;
     }
@@ -716,6 +715,23 @@ int main(int argc, char **argv)
     return 1;
   }
 
+  if (config->benchmark == true)
+  {
+    if (strcmp(config->algorithm, "hoohash") != 0)
+    {
+      printf("--benchmark currently supports only --algorithm hoohash.\n");
+      cleanup(1);
+      return 1;
+    }
+    int bench_status = run_hoohash_benchmark(ctx, config->benchmark_seconds);
+    fflush(stdout);
+    // cleanup() always exits; report a failed GPU check via the exit code.
+    if (bench_status != 0)
+      exit(2);
+    cleanup(0);
+    return 0;
+  }
+
   initialize_reporting_devices(ctx);
 
   struct MHD_Daemon *daemon = NULL;
@@ -724,40 +740,53 @@ int main(int argc, char **argv)
     daemon = start_api(ctx, config);
   }
 
-  // Main loop with reconnection logic and timeout
-  time_t reconnect_start_time = 0;
-  const int RECONNECT_TIMEOUT = 30; // 30 seconds timeout
+  /*
+   * Connection loop. The miner never gives up: pool maintenance or a network
+   * outage should not need a manual restart. Each failure moves on to the next
+   * configured pool; after a full round of failures the delay doubles, up to
+   * RECONNECT_MAX_DELAY_MS, so a dead pool is not hammered. A connection that
+   * stayed up for RECONNECT_STABLE_SECONDS resets the delay.
+   */
+  const int RECONNECT_MIN_DELAY_MS = 1000;
+  const int RECONNECT_MAX_DELAY_MS = 60000;
+  const int RECONNECT_STABLE_SECONDS = 60;
+  int reconnect_delay_ms = RECONNECT_MIN_DELAY_MS;
+  int failed_attempts = 0;
 
   while (true)
   {
     ctx->running = true;
+    time_t connected_at = time(NULL);
     if (start_stratum_connection(ctx, config) == 0)
     {
-      // Connection successful, reset reconnect timer
-      reconnect_start_time = 0;
       // Run until disconnection
       while (ctx->running)
       {
         sleep_ms(100); // Check running status periodically
       }
+      printf("Disconnected from stratum server.\n");
     }
-
-    // Disconnection detected or initialization failed
-    printf("Disconnected from stratum server. Reconnecting...\n");
     cleanup_stratum_connection(ctx);
-    if (reconnect_start_time == 0)
+
+    if (time(NULL) - connected_at >= RECONNECT_STABLE_SECONDS)
     {
-      reconnect_start_time = time(NULL);
+      failed_attempts = 0;
+      reconnect_delay_ms = RECONNECT_MIN_DELAY_MS;
     }
-    else if (time(NULL) - reconnect_start_time >= RECONNECT_TIMEOUT)
+    else
     {
-      printf("Reconnection timeout after %d seconds. Terminating miner.\n", RECONNECT_TIMEOUT);
-      cleanup(1);
-      return 1;
+      failed_attempts++;
     }
 
-    printf("Reconnecting in 0.1 second...\n");
-    sleep_ms(100);
+    int delay_ms = RECONNECT_MIN_DELAY_MS;
+    if (failed_attempts > 0 && failed_attempts % config->stratum_urls_num == 0)
+    {
+      // Every configured pool failed in a row: back off 2, 4, 8 ... 60 s.
+      reconnect_delay_ms = reconnect_delay_ms * 2 > RECONNECT_MAX_DELAY_MS ? RECONNECT_MAX_DELAY_MS : reconnect_delay_ms * 2;
+      delay_ms = reconnect_delay_ms;
+    }
+    printf("Reconnecting in %.1f seconds...\n", delay_ms / 1000.0);
+    sleep_ms(delay_ms);
   }
   if (daemon)
   {

@@ -50,7 +50,10 @@ typedef struct
     uint32_t key[8];
     blake3_chunk_state chunk;
     uint8_t cv_stack_len;
-    uint8_t cv_stack[(BLAKE3_MAX_DEPTH + 1) * BLAKE3_OUT_LEN];
+    // Hoohash hashes at most 80 bytes (one chunk), so nothing is ever pushed.
+    // 4 entries still cover inputs up to 8 chunks; the full 55-entry stack
+    // cost 1760 bytes of local memory per thread.
+    uint8_t cv_stack[4 * BLAKE3_OUT_LEN];
 } blake3_hasher;
 
 typedef struct
@@ -633,12 +636,20 @@ __device__ void blake3_hasher_update_base(blake3_hasher *self, const void *input
     }
     if (input_len > 0)
     {
-        uint8_t private_buffer[BLAKE3_CHUNK_LEN];
-        for (size_t i = 0; i < input_len; i++)
+        // Stage through a small buffer in block-sized pieces (BLAKE3 streaming
+        // gives the same result for any split) instead of a 1 KB local array.
+        uint8_t private_buffer[BLAKE3_BLOCK_LEN];
+        while (input_len > 0)
         {
-            private_buffer[i] = input_bytes[i];
+            size_t take = input_len < BLAKE3_BLOCK_LEN ? input_len : BLAKE3_BLOCK_LEN;
+            for (size_t i = 0; i < take; i++)
+            {
+                private_buffer[i] = input_bytes[i];
+            }
+            chunk_state_update(&self->chunk, (const char *)private_buffer, take);
+            input_bytes += take;
+            input_len -= take;
         }
-        chunk_state_update(&self->chunk, (const char *)private_buffer, input_len);
         hasher_merge_cv_stack(self, self->chunk.chunk_counter);
     }
 }
@@ -826,69 +837,32 @@ __device__ double ComplexNonLinear(double x)
 {
     double transformFactorOne = (x * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0 - floor((x * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0);
     double transformFactorTwo = (x * COMPLEX_TRANSFORM_MULTIPLIER) / 4.0 - floor((x * COMPLEX_TRANSFORM_MULTIPLIER) / 4.0);
-    if (transformFactorOne < 0.33)
-    {
-        if (transformFactorTwo < 0.25)
-        {
-            return MediumComplexNonLinear(x + (1 + transformFactorTwo));
-        }
-        else if (transformFactorTwo < 0.5)
-        {
-            return MediumComplexNonLinear(x - (1 + transformFactorTwo));
-        }
-        else if (transformFactorTwo < 0.75)
-        {
-            return MediumComplexNonLinear(x * (1 + transformFactorTwo));
-        }
-        else
-        {
-            return MediumComplexNonLinear(x / (1 + transformFactorTwo));
-        }
-    }
-    else if (transformFactorOne < 0.66)
-    {
-        if (transformFactorTwo < 0.25)
-        {
-            return IntermediateComplexNonLinear(x + (1 + transformFactorTwo));
-        }
-        else if (transformFactorTwo < 0.5)
-        {
-            return IntermediateComplexNonLinear(x - (1 + transformFactorTwo));
-        }
-        else if (transformFactorTwo < 0.75)
-        {
-            return IntermediateComplexNonLinear(x * (1 + transformFactorTwo));
-        }
-        else
-        {
-            return IntermediateComplexNonLinear(x / (1 + transformFactorTwo));
-        }
-    }
+    // Same arithmetic as the reference 3x4 branch tree, but with one call site
+    // per nonlinear function so diverged threads re-converge before the
+    // expensive transcendental code.
+    double a = 1 + transformFactorTwo;
+    double arg;
+    if (transformFactorTwo < 0.25)
+        arg = x + a;
+    else if (transformFactorTwo < 0.5)
+        arg = x - a;
+    else if (transformFactorTwo < 0.75)
+        arg = x * a;
     else
-    {
-        if (transformFactorTwo < 0.25)
-        {
-            return HighComplexNonLinear(x + (1 + transformFactorTwo));
-        }
-        else if (transformFactorTwo < 0.5)
-        {
-            return HighComplexNonLinear(x - (1 + transformFactorTwo));
-        }
-        else if (transformFactorTwo < 0.75)
-        {
-            return HighComplexNonLinear(x * (1 + transformFactorTwo));
-        }
-        else
-        {
-            return HighComplexNonLinear(x / (1 + transformFactorTwo));
-        }
-    }
+        arg = x / a;
+    if (transformFactorOne < 0.33)
+        return MediumComplexNonLinear(arg);
+    else if (transformFactorOne < 0.66)
+        return IntermediateComplexNonLinear(arg);
+    return HighComplexNonLinear(arg);
 }
 
 __device__ double TransformFactor(double x)
 {
-    const double granularity = 1024.0;
-    return x / granularity - floor(x / granularity);
+    // Multiplying by 2^-10 is bit-identical to dividing by 1024.0 and avoids
+    // an fp64 division.
+    const double inv_granularity = 1.0 / 1024.0;
+    return x * inv_granularity - floor(x * inv_granularity);
 }
 
 __device__ double ForComplex(double forComplex)
@@ -952,12 +926,16 @@ __device__ int compare_target(unsigned char *hash, unsigned char *target)
     return 0;
 }
 
-__device__ int HoohashMatrixMultiplication(const double mat[64][64],
+// Nibble value as double: a constant-cache load instead of an int->fp64
+// conversion (which runs at the slow fp64 rate).
+__constant__ double NIBBLE_VALUE[16] = {0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
+                                        8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0};
+
+__device__ int HoohashMatrixMultiplication(const double (*__restrict__ mat)[64],
                                            const uint8_t *hashBytes, uint8_t *output,
                                            uint64_t nonce)
 {
-    uint8_t vector[64] = {0};
-    double product[64] = {0};
+    double product[64];
     uint8_t scaledValues[32] = {0};
     uint8_t result[32] = {0};
     uint32_t H[8] = {0};
@@ -972,36 +950,52 @@ __device__ int HoohashMatrixMultiplication(const double mat[64][64],
     double nonceMod = (nonce & 0xFF);
     double divider = 0.0001;
     double multiplier = 1234;
+    // vector[2i] = hashBytes[i] >> 4, vector[2i+1] = hashBytes[i] & 0xF, packed
+    // high-nibble-first into 4 words so the inner loop shifts nibbles out of a
+    // register instead of indexing a local-memory array.
+    uint64_t words[4];
 #pragma unroll
-    for (int i = 0; i < 32; i++)
+    for (int q = 0; q < 4; q++)
     {
-        vector[2 * i] = hashBytes[i] >> 4;
-        vector[2 * i + 1] = hashBytes[i] & 0x0F;
+        uint64_t w = 0;
+#pragma unroll
+        for (int b = 0; b < 8; b++)
+            w = (w << 8) | (uint64_t)hashBytes[q * 8 + b];
+        words[q] = w;
     }
 
     double sw = 0.0;
     for (int i = 0; i < 64; i++)
     {
+        double acc = 0.0; // product[i], kept in a register for the whole row
+        uint64_t w = 0;
         for (int j = 0; j < 64; j++)
         {
+            if ((j & 15) == 0)
+                w = words[j >> 4];
+            double v = NIBBLE_VALUE[(unsigned)(w >> 60)];
+            w <<= 4;
+            // Every thread reads the same element: read-only cache broadcast.
+            double m = __ldg(&mat[i][j]);
             if (sw <= 0.02)
             {
-                double matrixScaledByHash = mat[i][j] * hashMod;
-                double matrixScaledByHashAndVector = matrixScaledByHash * (double)vector[j];
+                double matrixScaledByHash = m * hashMod;
+                double matrixScaledByHashAndVector = matrixScaledByHash * v;
                 double input = matrixScaledByHashAndVector + nonceMod;
                 double transformedInput = ForComplex(input);
-                double scaledByVector = transformedInput * (double)vector[j];
+                double scaledByVector = transformedInput * v;
                 double output = scaledByVector * multiplier;
-                product[i] += output;
+                acc += output;
             }
             else
             {
-                double matrixElementScaledByDivider = mat[i][j] * divider;
-                double output = matrixElementScaledByDivider * (double)vector[j];
-                product[i] += output;
+                double matrixElementScaledByDivider = m * divider;
+                double output = matrixElementScaledByDivider * v;
+                acc += output;
             }
-            sw = TransformFactor(product[i]);
+            sw = TransformFactor(acc);
         }
+        product[i] = acc;
     }
 #pragma unroll
     for (int i = 0; i < 64; i += 2)
@@ -1035,7 +1029,7 @@ extern "C" __global__ void Hoohash_hash(
     uint64_t start_nonce,
     const unsigned char *previous_header,
     const int64_t *timestamp,
-    const double matrix[64][64],
+    const double (*__restrict__ matrix)[64],
     unsigned char *target,
     CudaResult *result)
 {

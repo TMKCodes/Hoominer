@@ -135,15 +135,24 @@ static void calculate_optimal_dimensions(CudaResources *resource, int work_multi
     if (threads_per_block < warp_size)
         threads_per_block = warp_size;
 
-    // Compute total grid size
-    int grid_size = sm_count * target_blocks_per_sm;
+    // Compute total grid size. The work multiplier scales the grid: scaling the
+    // block instead would exceed maxThreadsPerBlock and make launches fail.
+    if (work_multiplier < 1)
+        work_multiplier = 1;
+    long long grid_size = (long long)sm_count * target_blocks_per_sm * work_multiplier;
     if (grid_size > resource->device_prop.maxGridSize[0])
         grid_size = resource->device_prop.maxGridSize[0];
+    // The kernel derives the nonce offset from a 32-bit int thread index.
+    const long long max_threads_per_launch = 1LL << 30;
+    if (grid_size * threads_per_block > max_threads_per_launch)
+        grid_size = max_threads_per_launch / threads_per_block;
+    if (grid_size < 1)
+        grid_size = 1;
 
-    resource->optimal_block_size = threads_per_block * work_multiplier;
-    resource->optimal_grid_size = grid_size;
+    resource->optimal_block_size = threads_per_block;
+    resource->optimal_grid_size = (size_t)grid_size;
 
-    printf("Calculated for %s: block_size=%d, grid_size=%d\n",
+    printf("Calculated for %s: block_size=%d, grid_size=%lld\n",
            resource->device_name, threads_per_block, grid_size);
 }
 
@@ -392,16 +401,26 @@ bool load_cuda_kernel_binary(CudaResources *resource, const char *cubin_filename
     }
 
     fseek(file, 0, SEEK_END);
-    size_t binary_size = ftell(file);
+    long file_size = ftell(file);
     rewind(file);
-    char *binary = (char *)malloc(binary_size);
+    if (file_size <= 0)
+    {
+        fprintf(stderr, "Failed to read %s: empty file\n", cubin_filename);
+        fclose(file);
+        return false;
+    }
+    size_t binary_size = (size_t)file_size;
+    // One extra byte: cuModuleLoadData accepts cubin or PTX, and PTX text
+    // must be NUL-terminated.
+    char *binary = (char *)malloc(binary_size + 1);
     if (!binary || fread(binary, 1, binary_size, file) != binary_size)
     {
         fprintf(stderr, "Failed to read %s\n", cubin_filename);
         free(binary);
         fclose(file);
-        return cudaErrorInvalidValue;
+        return false;
     }
+    binary[binary_size] = '\0';
     fclose(file);
 
     err = cudaSetDevice(resource->device_id);
@@ -409,7 +428,14 @@ bool load_cuda_kernel_binary(CudaResources *resource, const char *cubin_filename
     {
         fprintf(stderr, "Set device failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
         free(binary);
-        return err;
+        return false;
+    }
+
+    if (resource->module)
+    {
+        p_cuModuleUnload(resource->module);
+        resource->module = NULL;
+        resource->kernel = NULL;
     }
 
     cu_err = p_cuModuleLoadData(&resource->module, binary);
@@ -418,6 +444,7 @@ bool load_cuda_kernel_binary(CudaResources *resource, const char *cubin_filename
     {
         // Note: cuGetErrorString is not dynamically loaded for simplicity
         fprintf(stderr, "Module load failed for %s: %d\n", resource->device_name, cu_err);
+        resource->module = NULL;
         return false;
     }
 
@@ -426,6 +453,8 @@ bool load_cuda_kernel_binary(CudaResources *resource, const char *cubin_filename
     {
         fprintf(stderr, "Kernel %s creation failed for %s: %d\n", kernel_name, resource->device_name, cu_err);
         p_cuModuleUnload(resource->module);
+        resource->module = NULL;
+        resource->kernel = NULL;
         return false;
     }
 
@@ -435,6 +464,28 @@ bool load_cuda_kernel_binary(CudaResources *resource, const char *cubin_filename
     printf("Kernel %s loaded for %s\n", kernel_name, resource->device_name);
 
     return true;
+}
+
+// Upload `size` bytes only if they differ from what the device already holds.
+// The copy is made from the resource-owned cache, which stays valid until the
+// stream is synchronized at the end of the launch.
+static cudaError_t copy_if_changed(CudaResources *resource, void *device_ptr, void *cache,
+                                   const void *src, size_t size, int *valid)
+{
+    if (*valid && memcmp(cache, src, size) == 0)
+        return cudaSuccess;
+    memcpy(cache, src, size);
+    cudaError_t err = cudaMemcpyAsync(device_ptr, cache, size, cudaMemcpyHostToDevice, resource->stream);
+    *valid = (err == cudaSuccess);
+    return err;
+}
+
+static void invalidate_cuda_input_cache(CudaResources *resource)
+{
+    resource->cache_header_valid = 0;
+    resource->cache_timestamp_valid = 0;
+    resource->cache_target_valid = 0;
+    resource->cache_matrix_valid = 0;
 }
 
 cudaError_t run_cuda_hoohash_kernel(CudaResources *resource, unsigned char *previous_header, unsigned char *target, double matrix[64][64],
@@ -461,36 +512,25 @@ cudaError_t run_cuda_hoohash_kernel(CudaResources *resource, unsigned char *prev
         return err;
     }
 
-    err = cudaMemcpyAsync(resource->previous_header, previous_header, DOMAIN_HASH_SIZE, cudaMemcpyHostToDevice, resource->stream);
+    err = copy_if_changed(resource, resource->previous_header, resource->cache_header,
+                          previous_header, DOMAIN_HASH_SIZE, &resource->cache_header_valid);
+    if (err == cudaSuccess)
+        err = copy_if_changed(resource, resource->timestamp, &resource->cache_timestamp,
+                              &timestamp, sizeof(int64_t), &resource->cache_timestamp_valid);
+    if (err == cudaSuccess)
+        err = copy_if_changed(resource, resource->matrix, resource->cache_matrix,
+                              matrix, sizeof(resource->cache_matrix), &resource->cache_matrix_valid);
+    if (err == cudaSuccess)
+        err = copy_if_changed(resource, resource->target, resource->cache_target,
+                              target, DOMAIN_HASH_SIZE, &resource->cache_target_valid);
     if (err != cudaSuccess)
     {
-        fprintf(stderr, "Memory copy to previous_header failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
+        fprintf(stderr, "Input upload failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
+        invalidate_cuda_input_cache(resource);
         return err;
     }
 
-    err = cudaMemcpyAsync(resource->timestamp, &timestamp, sizeof(int64_t), cudaMemcpyHostToDevice, resource->stream);
-    if (err != cudaSuccess)
-    {
-        fprintf(stderr, "Memory copy to timestamp failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
-        return err;
-    }
-
-    err = cudaMemcpyAsync(resource->matrix, matrix, 64 * 64 * sizeof(double), cudaMemcpyHostToDevice, resource->stream);
-    if (err != cudaSuccess)
-    {
-        fprintf(stderr, "Memory copy to matrix failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
-        return err;
-    }
-
-    err = cudaMemcpyAsync(resource->target, target, DOMAIN_HASH_SIZE, cudaMemcpyHostToDevice, resource->stream);
-    if (err != cudaSuccess)
-    {
-        fprintf(stderr, "Memory copy to target failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
-        return err;
-    }
-
-    CudaResult init_result = {0};
-    err = cudaMemcpyAsync(resource->result, &init_result, sizeof(CudaResult), cudaMemcpyHostToDevice, resource->stream);
+    err = cudaMemsetAsync(resource->result, 0, sizeof(CudaResult), resource->stream);
     if (err != cudaSuccess)
     {
         fprintf(stderr, "Result buffer initialization failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
@@ -516,6 +556,7 @@ cudaError_t run_cuda_hoohash_kernel(CudaResources *resource, unsigned char *prev
     if (cu_err != CUDA_SUCCESS)
     {
         fprintf(stderr, "Kernel launch failed for %s: %d\n", resource->device_name, cu_err);
+        invalidate_cuda_input_cache(resource);
         return cudaErrorLaunchFailure;
     }
 
@@ -523,6 +564,7 @@ cudaError_t run_cuda_hoohash_kernel(CudaResources *resource, unsigned char *prev
     if (err != cudaSuccess)
     {
         fprintf(stderr, "Kernel launch error for %s: %s\n", resource->device_name, cudaGetErrorString(err));
+        invalidate_cuda_input_cache(resource);
         return err;
     }
 
@@ -530,6 +572,7 @@ cudaError_t run_cuda_hoohash_kernel(CudaResources *resource, unsigned char *prev
     if (err != cudaSuccess)
     {
         fprintf(stderr, "Result copy failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
+        invalidate_cuda_input_cache(resource);
         return err;
     }
 
@@ -537,6 +580,7 @@ cudaError_t run_cuda_hoohash_kernel(CudaResources *resource, unsigned char *prev
     if (err != cudaSuccess)
     {
         fprintf(stderr, "Stream synchronization failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
+        invalidate_cuda_input_cache(resource);
         return err;
     }
 
@@ -555,11 +599,21 @@ void cleanup_cuda_resources(CudaResources *resource)
     cudaFree(resource->target);
     cudaFree(resource->result);
     cudaFree(resource->nonces_processed);
+    resource->previous_header = NULL;
+    resource->timestamp = NULL;
+    resource->matrix = NULL;
+    resource->target = NULL;
+    resource->result = NULL;
+    resource->nonces_processed = NULL;
     if (resource->module && p_cuModuleUnload)
     {
         p_cuModuleUnload(resource->module);
     }
-    cudaStreamDestroy(resource->stream);
+    resource->module = NULL;
+    resource->kernel = NULL;
+    if (resource->stream)
+        cudaStreamDestroy(resource->stream);
+    resource->stream = NULL;
 }
 
 void cleanup_all_cuda_gpus(CudaResources *resources, unsigned int device_count)

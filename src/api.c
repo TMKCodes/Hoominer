@@ -1,5 +1,6 @@
 #include "api.h"
 #include <string.h>
+#include <time.h>
 
 // Callback for handling HTTP requests
 static enum MHD_Result request_handler(void *cls, struct MHD_Connection *connection,
@@ -48,7 +49,7 @@ static enum MHD_Result request_handler(void *cls, struct MHD_Connection *connect
             json_object_array_add(busid_array, json_object_new_int(ctx->opencl_resources[i].pci_bus_id));
           }
         }
-        if (ctx->config->disable_opencl == false)
+        if (ctx->config->disable_cuda == false)
         {
           for (unsigned int i = 0; i < ctx->cuda_device_count; i++)
           {
@@ -61,7 +62,7 @@ static enum MHD_Result request_handler(void *cls, struct MHD_Connection *connect
       struct json_object *hash_array = json_object_new_array();
       for (uint32_t i = 0; i < ctx->hd->device_count; i++)
       {
-        json_object_array_add(hash_array, json_object_new_int(ctx->hd->devices[i]->hashrate));
+        json_object_array_add(hash_array, json_object_new_int64((int64_t)ctx->hd->devices[i]->hashrate));
       }
       json_object_object_add(root, "hash", hash_array);
       struct json_object *units_string = json_object_new_string("hs");
@@ -70,20 +71,20 @@ static enum MHD_Result request_handler(void *cls, struct MHD_Connection *connect
       struct json_object *air_object = json_object_new_array();
 
       json_object_object_add(root, "air", air_object);
-      int all_accepted = 0;
+      int64_t all_accepted = 0;
       for (uint32_t i = 0; i < ctx->hd->device_count; i++)
       {
         all_accepted += ctx->hd->devices[i]->accepted;
       }
 
-      int all_rejected = 0;
+      int64_t all_rejected = 0;
       for (uint32_t i = 0; i < ctx->hd->device_count; i++)
       {
         all_rejected += ctx->hd->devices[i]->stales + ctx->hd->devices[i]->rejected;
       }
-      json_object_array_add(air_object, json_object_new_int(all_accepted));
+      json_object_array_add(air_object, json_object_new_int64(all_accepted));
       json_object_array_add(air_object, json_object_new_int(0));
-      json_object_array_add(air_object, json_object_new_int(all_rejected));
+      json_object_array_add(air_object, json_object_new_int64(all_rejected));
 
       struct json_object *shares_object = json_object_new_object();
       struct json_object *accepted_shares = json_object_new_array();
@@ -92,12 +93,12 @@ static enum MHD_Result request_handler(void *cls, struct MHD_Connection *connect
 
       for (uint32_t i = 0; i < ctx->hd->device_count; i++)
       {
-        json_object_array_add(accepted_shares, json_object_new_int(ctx->hd->devices[i]->accepted));
+        json_object_array_add(accepted_shares, json_object_new_int64((int64_t)ctx->hd->devices[i]->accepted));
       }
 
       for (uint32_t i = 0; i < ctx->hd->device_count; i++)
       {
-        json_object_array_add(rejected_shares, json_object_new_int(ctx->hd->devices[i]->stales + ctx->hd->devices[i]->rejected));
+        json_object_array_add(rejected_shares, json_object_new_int64((int64_t)(ctx->hd->devices[i]->stales + ctx->hd->devices[i]->rejected)));
       }
 
       for (uint32_t i = 0; i < ctx->hd->device_count; i++)
@@ -115,6 +116,7 @@ static enum MHD_Result request_handler(void *cls, struct MHD_Connection *connect
 
       struct json_object *version_string = json_object_new_string(ctx->version);
       json_object_object_add(root, "miner_version", version_string);
+      json_object_object_add(root, "uptime", json_object_new_int64((int64_t)(time(NULL) - ctx->hd->start_time)));
 
       const char *json_str = json_object_to_json_string(root);
       char *json_response = strdup(json_str);

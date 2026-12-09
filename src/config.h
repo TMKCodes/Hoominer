@@ -26,6 +26,7 @@ struct HoominerConfig
   char *algorithm;
   int opencl_optimization_level;
   int gpu_work_multiplier;
+  int gpu_batch_ms; // Target duration of one GPU kernel launch; 0 disables auto-tuning
   bool disable_cpu;
   bool disable_gpu;
   bool disable_opencl;
@@ -36,6 +37,8 @@ struct HoominerConfig
   char *selected_gpus_str;
   char *build_options;
   bool list_gpus;
+  bool benchmark;        // --benchmark: verify GPUs and measure hashrate offline
+  int benchmark_seconds; // per device
   bool debug;
   int selected_gpus[256];
   int selected_gpus_num;

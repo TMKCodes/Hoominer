@@ -182,7 +182,9 @@ cl_int calculate_work_sizes(StratumContext *ctx, OpenCLResources *resource)
   {
     fprintf(stderr, "Work group query failed for %s: %d\n", resource->device_name, err);
     clReleaseKernel(resource->kernel);
+    resource->kernel = NULL;
     clReleaseProgram(resource->program);
+    resource->program = NULL;
     return err;
   }
   err = clGetKernelWorkGroupInfo(resource->kernel, resource->device, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE,
@@ -374,6 +376,48 @@ int compare_pci_bus_id(const void *a, const void *b)
   return (int)(ra->pci_bus_id - rb->pci_bus_id);
 }
 
+static cl_mem create_buffer(OpenCLResources *r, cl_mem_flags flags, size_t size, cl_int *err)
+{
+  cl_mem buf = clCreateBuffer(r->context, flags, size, NULL, err);
+  return (*err == CL_SUCCESS) ? buf : NULL;
+}
+
+/*
+ * Create the context, queue and device buffers for one device. On failure the
+ * caller releases whatever was created with cleanup_opencl_resources().
+ */
+static cl_int opencl_create_device_objects(OpenCLResources *r)
+{
+  cl_int err = CL_SUCCESS;
+  r->context = clCreateContext(NULL, 1, &r->device, NULL, NULL, &err);
+  if (err != CL_SUCCESS)
+  {
+    r->context = NULL;
+    return err;
+  }
+  r->queue = clCreateCommandQueueWithProperties(r->context, r->device, NULL, &err);
+  if (err != CL_SUCCESS)
+  {
+    r->queue = NULL;
+    return err;
+  }
+  if (!(r->previous_header_buf = create_buffer(r, CL_MEM_READ_ONLY, DOMAIN_HASH_SIZE, &err)))
+    return err;
+  if (!(r->timestamp_buf = create_buffer(r, CL_MEM_READ_ONLY, sizeof(cl_long), &err)))
+    return err;
+  if (!(r->matrix_buf = create_buffer(r, CL_MEM_READ_ONLY, sizeof(r->cache_matrix), &err)))
+    return err;
+  if (!(r->matrix_scaled_buf = create_buffer(r, CL_MEM_READ_ONLY, sizeof(r->cache_matrix_scaled), &err)))
+    return err;
+  if (!(r->target_buf = create_buffer(r, CL_MEM_READ_ONLY, DOMAIN_HASH_SIZE, &err)))
+    return err;
+  if (!(r->result_buf = create_buffer(r, CL_MEM_READ_WRITE, sizeof(OpenCLResult), &err)))
+    return err;
+  if (!(r->pepepow_header_buf = create_buffer(r, CL_MEM_READ_ONLY, 80, &err)))
+    return err;
+  return CL_SUCCESS;
+}
+
 OpenCLResources *initalize_all_opencl_gpus(StratumContext *ctx, cl_uint *device_count)
 {
   cl_uint num_platforms = 0;
@@ -520,15 +564,15 @@ OpenCLResources *initalize_all_opencl_gpus(StratumContext *ctx, cl_uint *device_
     err = clGetDeviceInfo(device, CL_DEVICE_NAME, sizeof(device_name), device_name, NULL);
     if (err != CL_SUCCESS)
     {
-      fprintf(stderr, "Device name query failed: %d\n", err);
-      goto cleanup;
+      fprintf(stderr, "Skipping OpenCL device: name query failed: %d\n", err);
+      continue;
     }
 
     err = clGetDeviceInfo(device, CL_DEVICE_VENDOR, sizeof(vendor), vendor, NULL);
     if (err != CL_SUCCESS)
     {
-      fprintf(stderr, "Device (%s) vendor query failed: %d\n", device_name, err);
-      goto cleanup;
+      fprintf(stderr, "Skipping OpenCL device '%s': vendor query failed: %d\n", device_name, err);
+      continue;
     }
 
     cl_uint pci_bus_id = get_opencl_pci_bus_id(device);
@@ -563,81 +607,35 @@ OpenCLResources *initalize_all_opencl_gpus(StratumContext *ctx, cl_uint *device_
         continue;
       }
     }
-    else
-    {
-      printf("Using device %u (%s, PCI-BUS-ID: %u)\n", devices_found, device_name, pci_bus_id);
-    }
 
-    res[devices_found].platform = platform;
-    res[devices_found].device = device;
-    strncpy(res[devices_found].device_name, device_name, sizeof(res[devices_found].device_name) - 1);
-    res[devices_found].pci_bus_id = pci_bus_id;
+    OpenCLResources *r = &res[devices_found];
+    r->platform = platform;
+    r->device = device;
+    strncpy(r->device_name, device_name, sizeof(r->device_name) - 1);
+    r->pci_bus_id = pci_bus_id;
 
-    err = clGetDeviceInfo(res[devices_found].device, CL_DEVICE_EXTENSIONS, sizeof(extensions), extensions, NULL);
+    // A device that cannot mine (e.g. an iGPU without fp64) is skipped; it
+    // must not disable OpenCL mining on the other GPUs.
+    err = clGetDeviceInfo(device, CL_DEVICE_EXTENSIONS, sizeof(extensions), extensions, NULL);
     if (err != CL_SUCCESS || !strstr(extensions, "cl_khr_fp64"))
     {
-      fprintf(stderr, "Device %u (%s, PCI-BUS-ID: %u) lacks cl_khr_fp64: %d\n",
-              devices_found, res[devices_found].device_name, res[devices_found].pci_bus_id, err);
-      goto cleanup;
+      fprintf(stderr, "Skipping OpenCL device '%s' (PCI-BUS-ID: %u): no double precision (cl_khr_fp64) support\n",
+              device_name, pci_bus_id);
+      memset(r, 0, sizeof(*r));
+      continue;
     }
 
-    res[devices_found].context = clCreateContext(NULL, 1, &res[devices_found].device, NULL, NULL, &err);
+    err = opencl_create_device_objects(r);
     if (err != CL_SUCCESS)
     {
-      fprintf(stderr, "Device %u (PCI-BUS-ID: %u) context failed: %d\n", devices_found, res[devices_found].pci_bus_id, err);
-      goto cleanup;
+      fprintf(stderr, "Skipping OpenCL device '%s' (PCI-BUS-ID: %u): setup failed: %d\n",
+              device_name, pci_bus_id, err);
+      cleanup_opencl_resources(r);
+      memset(r, 0, sizeof(*r));
+      continue;
     }
 
-    res[devices_found].queue = clCreateCommandQueueWithProperties(res[devices_found].context, res[devices_found].device, NULL, &err);
-    if (err != CL_SUCCESS)
-    {
-      fprintf(stderr, "Device %u (PCI-BUS-ID: %u) creation failed: %d\n", devices_found, res[devices_found].pci_bus_id, err);
-      clReleaseContext(res[devices_found].context);
-      goto cleanup;
-    }
-
-    res[devices_found].previous_header_buf = clCreateBuffer(res[devices_found].context, CL_MEM_READ_ONLY, DOMAIN_HASH_SIZE, NULL, &err);
-    if (err != CL_SUCCESS)
-    {
-      fprintf(stderr, "Device %u (PCI-BUS-ID: %u) buffer creation failed: %d\n", devices_found, res[devices_found].pci_bus_id, err);
-      goto cleanup;
-    }
-
-    res[devices_found].timestamp_buf = clCreateBuffer(res[devices_found].context, CL_MEM_READ_ONLY, sizeof(cl_long), NULL, &err);
-    if (err != CL_SUCCESS)
-    {
-      fprintf(stderr, "Device %u (PCI-BUS-ID: %u) buffer creation failed: %d\n", devices_found, res[devices_found].pci_bus_id, err);
-      goto cleanup;
-    }
-
-    res[devices_found].matrix_buf = clCreateBuffer(res[devices_found].context, CL_MEM_READ_ONLY, 64 * 64 * sizeof(double), NULL, &err);
-    if (err != CL_SUCCESS)
-    {
-      fprintf(stderr, "Device %u (PCI-BUS-ID: %u) buffer creation failed: %d\n", devices_found, res[devices_found].pci_bus_id, err);
-      goto cleanup;
-    }
-
-    res[devices_found].target_buf = clCreateBuffer(res[devices_found].context, CL_MEM_READ_ONLY, DOMAIN_HASH_SIZE, NULL, &err);
-    if (err != CL_SUCCESS)
-    {
-      fprintf(stderr, "Device %u (PCI-BUS-ID: %u) buffer creation failed: %d\n", devices_found, res[devices_found].pci_bus_id, err);
-      goto cleanup;
-    }
-
-    res[devices_found].result_buf = clCreateBuffer(res[devices_found].context, CL_MEM_READ_WRITE, sizeof(OpenCLResult), NULL, &err);
-    if (err != CL_SUCCESS)
-    {
-      fprintf(stderr, "Device %u (PCI-BUS-ID: %u) buffer creation failed: %d\n", devices_found, res[devices_found].pci_bus_id, err);
-      goto cleanup;
-    }
-
-    res[devices_found].pepepow_header_buf = clCreateBuffer(res[devices_found].context, CL_MEM_READ_ONLY, 80, NULL, &err);
-    if (err != CL_SUCCESS)
-    {
-      fprintf(stderr, "Device %u (PCI-BUS-ID: %u) pepepow header buffer creation failed: %d\n", devices_found, res[devices_found].pci_bus_id, err);
-      goto cleanup;
-    }
-
+    printf("Using OpenCL device %u (%s, PCI-BUS-ID: %u)\n", devices_found, device_name, pci_bus_id);
     devices_found++;
   }
 
@@ -647,12 +645,10 @@ OpenCLResources *initalize_all_opencl_gpus(StratumContext *ctx, cl_uint *device_
     goto cleanup_candidates;
   }
 
-  res = (OpenCLResources *)realloc(res, devices_found * sizeof(OpenCLResources));
-  if (!res)
-  {
-    fprintf(stderr, "Memory reallocation failed\n");
-    goto cleanup;
-  }
+  /* Shrinking cannot meaningfully fail; keep the larger block if it does. */
+  OpenCLResources *shrunk = (OpenCLResources *)realloc(res, devices_found * sizeof(OpenCLResources));
+  if (shrunk)
+    res = shrunk;
 
   qsort(res, devices_found, sizeof(OpenCLResources), compare_pci_bus_id);
 
@@ -661,28 +657,6 @@ OpenCLResources *initalize_all_opencl_gpus(StratumContext *ctx, cl_uint *device_
   free(candidate_platforms);
   free(platforms);
   return res;
-
-cleanup:
-  for (cl_uint j = 0; j < devices_found; j++)
-  {
-    if (res[j].previous_header_buf)
-      clReleaseMemObject(res[j].previous_header_buf);
-    if (res[j].timestamp_buf)
-      clReleaseMemObject(res[j].timestamp_buf);
-    if (res[j].matrix_buf)
-      clReleaseMemObject(res[j].matrix_buf);
-    if (res[j].target_buf)
-      clReleaseMemObject(res[j].target_buf);
-    if (res[j].result_buf)
-      clReleaseMemObject(res[j].result_buf);
-    if (res[j].pepepow_header_buf)
-      clReleaseMemObject(res[j].pepepow_header_buf);
-    if (res[j].queue)
-      clReleaseCommandQueue(res[j].queue);
-    if (res[j].context)
-      clReleaseContext(res[j].context);
-  }
-  free(res);
 
 cleanup_candidates:
   free(candidate_devices);
@@ -936,6 +910,7 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
     free(log);
     free(opts);
     clReleaseProgram(resource->program);
+    resource->program = NULL;
     return err;
   }
 
@@ -969,6 +944,7 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
   {
     fprintf(stderr, "Kernel creation failed for %s: %d\n", resource->device_name, err);
     clReleaseProgram(resource->program);
+    resource->program = NULL;
     return err;
   }
 
@@ -977,9 +953,11 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
   {
     fprintf(stderr, "Calculate worksizes failed for %s: %d\n", resource->device_name, err);
     clReleaseProgram(resource->program);
+    resource->program = NULL;
     return err;
   }
 
+  resource->debug_telemetry = (ctx->config->debug == 1);
   printf("Kernel %s compiled for %s\n", kernel_name, resource->device_name);
   return CL_SUCCESS;
 }
@@ -991,40 +969,12 @@ cl_int opencl_reinit_device(StratumContext *ctx, OpenCLResources *resource, cons
 
   cleanup_opencl_resources(resource);
 
-  cl_int err = CL_SUCCESS;
-  resource->context = clCreateContext(NULL, 1, &resource->device, NULL, NULL, &err);
+  cl_int err = opencl_create_device_objects(resource);
   if (err != CL_SUCCESS)
   {
-    fprintf(stderr, "OpenCL reset: context create failed for %s: %d\n", resource->device_name, err);
-    return err;
-  }
-
-  resource->queue = clCreateCommandQueueWithProperties(resource->context, resource->device, NULL, &err);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "OpenCL reset: queue create failed for %s: %d\n", resource->device_name, err);
+    fprintf(stderr, "OpenCL reset: device setup failed for %s: %d\n", resource->device_name, err);
     goto fail;
   }
-
-  resource->previous_header_buf = clCreateBuffer(resource->context, CL_MEM_READ_ONLY, DOMAIN_HASH_SIZE, NULL, &err);
-  if (err != CL_SUCCESS)
-    goto fail;
-  resource->timestamp_buf = clCreateBuffer(resource->context, CL_MEM_READ_ONLY, sizeof(cl_long), NULL, &err);
-  if (err != CL_SUCCESS)
-    goto fail;
-  resource->matrix_buf = clCreateBuffer(resource->context, CL_MEM_READ_ONLY, 64 * 64 * sizeof(double), NULL, &err);
-  if (err != CL_SUCCESS)
-    goto fail;
-  resource->target_buf = clCreateBuffer(resource->context, CL_MEM_READ_ONLY, DOMAIN_HASH_SIZE, NULL, &err);
-  if (err != CL_SUCCESS)
-    goto fail;
-  resource->result_buf = clCreateBuffer(resource->context, CL_MEM_READ_WRITE, sizeof(OpenCLResult), NULL, &err);
-  if (err != CL_SUCCESS)
-    goto fail;
-
-  resource->pepepow_header_buf = clCreateBuffer(resource->context, CL_MEM_READ_ONLY, 80, NULL, &err);
-  if (err != CL_SUCCESS)
-    goto fail;
 
   err = compile_opencl_kernel_from_xxd_header(ctx, resource, kernel, kernel_length, kernel_name, required_extensions, num_required_extensions);
   if (err != CL_SUCCESS)
@@ -1078,6 +1028,7 @@ cl_int load_opencl_kernel_binary(StratumContext *ctx, OpenCLResources *resource,
     clGetProgramBuildInfo(resource->program, resource->device, CL_PROGRAM_BUILD_LOG, sizeof(log), log, NULL);
     fprintf(stderr, "Build failed for %s: %s\n", resource->device_name, log);
     clReleaseProgram(resource->program);
+    resource->program = NULL;
     return err;
   }
 
@@ -1086,6 +1037,7 @@ cl_int load_opencl_kernel_binary(StratumContext *ctx, OpenCLResources *resource,
   {
     fprintf(stderr, "Kernel creation failed for %s: %d\n", resource->device_name, err);
     clReleaseProgram(resource->program);
+    resource->program = NULL;
     return err;
   }
   err = calculate_work_sizes(ctx, resource);
@@ -1093,10 +1045,93 @@ cl_int load_opencl_kernel_binary(StratumContext *ctx, OpenCLResources *resource,
   {
     fprintf(stderr, "Calculate worksizes failed for %s: %d\n", resource->device_name, err);
     clReleaseProgram(resource->program);
+    resource->program = NULL;
     return err;
   }
   printf("Kernel %s loaded for %s\n", kernel_name, resource->device_name);
   return CL_SUCCESS;
+}
+
+/*
+ * Enqueue a non-blocking write of `size` bytes only if they differ from what
+ * the device already holds. The host copy lives in the resource (`cache`), so
+ * it stays valid until the queue drains; every launch ends with a blocking
+ * read, which guarantees that.
+ */
+static cl_int write_if_changed(OpenCLResources *resource, cl_mem buf, void *cache,
+                               const void *src, size_t size, int *valid)
+{
+  if (*valid && memcmp(cache, src, size) == 0)
+    return CL_SUCCESS;
+  memcpy(cache, src, size);
+  cl_int err = clEnqueueWriteBuffer(resource->queue, buf, CL_FALSE, 0, size, cache, 0, NULL, NULL);
+  *valid = (err == CL_SUCCESS);
+  return err;
+}
+
+/*
+ * Upload the job matrix and its pre-scaled copy (mat * HOOHASH_DIVIDER, used on
+ * the kernel's hot path) when the matrix changes. A plain IEEE double multiply
+ * on the host rounds exactly like the reference implementation's per-element
+ * `mat[i][j] * divider`, so the hash is unchanged.
+ */
+#define HOOHASH_DIVIDER 0.0001
+static cl_int upload_matrix_if_changed(OpenCLResources *resource, double matrix[64][64])
+{
+  if (resource->cache_matrix_valid &&
+      memcmp(resource->cache_matrix, matrix, sizeof(resource->cache_matrix)) == 0)
+    return CL_SUCCESS;
+  memcpy(resource->cache_matrix, matrix, sizeof(resource->cache_matrix));
+  for (size_t k = 0; k < 64 * 64; k++)
+    resource->cache_matrix_scaled[k] = resource->cache_matrix[k] * HOOHASH_DIVIDER;
+  cl_int err = clEnqueueWriteBuffer(resource->queue, resource->matrix_buf, CL_FALSE, 0,
+                                    sizeof(resource->cache_matrix), resource->cache_matrix, 0, NULL, NULL);
+  err |= clEnqueueWriteBuffer(resource->queue, resource->matrix_scaled_buf, CL_FALSE, 0,
+                              sizeof(resource->cache_matrix_scaled), resource->cache_matrix_scaled, 0, NULL, NULL);
+  resource->cache_matrix_valid = (err == CL_SUCCESS);
+  return err;
+}
+
+static void invalidate_input_cache(OpenCLResources *resource)
+{
+  resource->cache_prev_header_valid = 0;
+  resource->cache_pepepow_header_valid = 0;
+  resource->cache_timestamp_valid = 0;
+  resource->cache_target_valid = 0;
+  resource->cache_matrix_valid = 0;
+}
+
+/* Zero the result slot, launch, and read the result back (the only sync point). */
+static cl_int launch_and_read(OpenCLResources *resource, cl_ulong global_work_size,
+                              cl_ulong local_work_size, OpenCLResult *result)
+{
+  static const cl_uchar zero_result[OPENCL_RESULT_WIRE_SIZE] = {0};
+  cl_int err = clEnqueueWriteBuffer(resource->queue, resource->result_buf, CL_FALSE,
+                                    0, OPENCL_RESULT_WIRE_SIZE, zero_result, 0, NULL, NULL);
+  if (err != CL_SUCCESS)
+  {
+    fprintf(stderr, "Result buffer write failed for %s: %d\n", resource->device_name, err);
+    return err;
+  }
+
+  size_t global = (size_t)global_work_size;
+  size_t local = (size_t)local_work_size;
+  err = clEnqueueNDRangeKernel(resource->queue, resource->kernel, 1, NULL,
+                               &global, &local, 0, NULL, NULL);
+  if (err != CL_SUCCESS)
+  {
+    fprintf(stderr, "Kernel execution failed for %s: %d\n", resource->device_name, err);
+    sleep_ms(1000);
+    return err;
+  }
+
+  // Blocking read on an in-order queue: waits for the uploads and the kernel.
+  memset(result, 0, sizeof(*result));
+  err = clEnqueueReadBuffer(resource->queue, resource->result_buf, CL_TRUE,
+                            0, OPENCL_RESULT_WIRE_SIZE, result, 0, NULL, NULL);
+  if (err != CL_SUCCESS)
+    fprintf(stderr, "Read failed for %s: %d\n", resource->device_name, err);
+  return err;
 }
 
 cl_int run_opencl_hoohash_kernel(OpenCLResources *resource, cl_ulong global_work_size, cl_ulong local_work_size,
@@ -1114,141 +1149,49 @@ cl_int run_opencl_hoohash_kernel(OpenCLResources *resource, cl_ulong global_work
     return CL_INVALID_VALUE;
   }
 
-  // Flatten matrix into row-major 1D array to guarantee layout
-  const size_t MAT_DIM = 64;
-  const size_t MAT_COUNT = MAT_DIM * MAT_DIM;
-  const size_t MAT_BYTES = MAT_COUNT * sizeof(double);
-  if (!resource->flat_matrix_host || resource->flat_matrix_bytes < MAT_BYTES)
-  {
-    double *new_buf = (double *)realloc(resource->flat_matrix_host, MAT_BYTES);
-    if (!new_buf)
-    {
-      fprintf(stderr, "Failed to allocate host buffer for flattened matrix\n");
-      return CL_OUT_OF_HOST_MEMORY;
-    }
-    resource->flat_matrix_host = new_buf;
-    resource->flat_matrix_bytes = MAT_BYTES;
-  }
-  double *flat_matrix = resource->flat_matrix_host;
-  for (size_t r = 0; r < MAT_DIM; ++r)
-  {
-    for (size_t c = 0; c < MAT_DIM; ++c)
-    {
-      flat_matrix[r * MAT_DIM + c] = matrix[r][c];
-    }
-  }
-
-  // Write to persistent buffers asynchronously
-  err = clEnqueueWriteBuffer(resource->queue, resource->previous_header_buf,
-                             CL_TRUE, 0, DOMAIN_HASH_SIZE, previous_header,
-                             0, NULL, NULL);
-  err |= clEnqueueWriteBuffer(resource->queue, resource->timestamp_buf,
-                              CL_TRUE, 0, sizeof(cl_long), &timestamp,
-                              0, NULL, NULL);
-  err |= clEnqueueWriteBuffer(resource->queue, resource->matrix_buf,
-                              CL_TRUE, 0, MAT_BYTES, flat_matrix,
-                              0, NULL, NULL);
-  err |= clEnqueueWriteBuffer(resource->queue, resource->target_buf,
-                              CL_TRUE, 0, DOMAIN_HASH_SIZE, target,
-                              0, NULL, NULL);
+  // double[64][64] is contiguous row-major, the layout the kernel expects.
+  err = write_if_changed(resource, resource->previous_header_buf, resource->cache_prev_header,
+                         previous_header, DOMAIN_HASH_SIZE, &resource->cache_prev_header_valid);
+  err |= write_if_changed(resource, resource->timestamp_buf, &resource->cache_timestamp,
+                          &timestamp, sizeof(cl_long), &resource->cache_timestamp_valid);
+  err |= upload_matrix_if_changed(resource, matrix);
+  err |= write_if_changed(resource, resource->target_buf, resource->cache_target,
+                          target, DOMAIN_HASH_SIZE, &resource->cache_target_valid);
   if (err != CL_SUCCESS)
   {
     fprintf(stderr, "Buffer write failed for %s: %d\n", resource->device_name, err);
+    invalidate_input_cache(resource);
     sleep_ms(1000);
-    goto cleanup;
-  }
-
-  // Initialize result buffer
-  OpenCLResult init_result = {0};
-  err = clEnqueueWriteBuffer(resource->queue, resource->result_buf, CL_TRUE,
-                             0, sizeof(OpenCLResult), &init_result,
-                             0, NULL, NULL);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Result buffer write failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
+    return err;
   }
 
   // Set kernel arguments (assumes kernel signature expects matrix as __global const double *matrix)
   err = clSetKernelArg(resource->kernel, 0, sizeof(cl_ulong), &local_work_size);
+  err |= clSetKernelArg(resource->kernel, 1, sizeof(cl_ulong), &start_nonce);
+  err |= clSetKernelArg(resource->kernel, 2, sizeof(cl_mem), &resource->previous_header_buf);
+  err |= clSetKernelArg(resource->kernel, 3, sizeof(cl_mem), &resource->timestamp_buf);
+  err |= clSetKernelArg(resource->kernel, 4, sizeof(cl_mem), &resource->matrix_buf);
+  err |= clSetKernelArg(resource->kernel, 5, sizeof(cl_mem), &resource->target_buf);
+  err |= clSetKernelArg(resource->kernel, 6, sizeof(cl_mem), &resource->result_buf);
+  err |= clSetKernelArg(resource->kernel, 7, sizeof(cl_mem), &resource->matrix_scaled_buf);
   if (err != CL_SUCCESS)
   {
-    fprintf(stderr, "Local work size buf failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-  err = clSetKernelArg(resource->kernel, 1, sizeof(cl_ulong), &start_nonce);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Start nonce buf failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-  err = clSetKernelArg(resource->kernel, 2, sizeof(cl_mem), &resource->previous_header_buf);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Previous header buf failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-  err = clSetKernelArg(resource->kernel, 3, sizeof(cl_mem), &resource->timestamp_buf);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Timestamp buf failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-  err = clSetKernelArg(resource->kernel, 4, sizeof(cl_mem), &resource->matrix_buf);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Matrix buf failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-  err = clSetKernelArg(resource->kernel, 5, sizeof(cl_mem), &resource->target_buf);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Target buf failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-  err = clSetKernelArg(resource->kernel, 6, sizeof(cl_mem), &resource->result_buf);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Result buf failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
+    fprintf(stderr, "Setting kernel arguments failed for %s: %d\n", resource->device_name, err);
+    return err;
   }
 
-  // Execute kernel asynchronously, waiting for all writes to finish
-  err = clEnqueueNDRangeKernel(resource->queue, resource->kernel, 1, NULL,
-                               (const size_t *)&global_work_size,
-                               (const size_t *)&local_work_size,
-                               0, NULL, NULL);
+  err = launch_and_read(resource, global_work_size, local_work_size, result);
   if (err != CL_SUCCESS)
   {
-    fprintf(stderr, "Kernel execution failed for %s: %d\n", resource->device_name, err);
-    sleep_ms(1000);
-    goto cleanup;
-  }
-
-  // Ensure kernel completion before reading
-  err = clFinish(resource->queue);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Queue finish failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-
-  // Read result
-  err = clEnqueueReadBuffer(resource->queue, resource->result_buf, CL_TRUE,
-                            0, sizeof(OpenCLResult), result, 0,
-                            NULL, NULL);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Read failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
+    invalidate_input_cache(resource);
+    return err;
   }
 
   maybe_unload_opencl_compiler(resource);
-  log_opencl_cache_telemetry(resource);
+  if (resource->debug_telemetry)
+    log_opencl_cache_telemetry(resource);
 
-cleanup:
-
-  return err;
+  return CL_SUCCESS;
 }
 
 void cleanup_opencl_resources(OpenCLResources *resource)
@@ -1262,6 +1205,8 @@ void cleanup_opencl_resources(OpenCLResources *resource)
     clReleaseMemObject(resource->timestamp_buf);
   if (resource->matrix_buf)
     clReleaseMemObject(resource->matrix_buf);
+  if (resource->matrix_scaled_buf)
+    clReleaseMemObject(resource->matrix_scaled_buf);
   if (resource->target_buf)
     clReleaseMemObject(resource->target_buf);
   if (resource->result_buf)
@@ -1276,10 +1221,19 @@ void cleanup_opencl_resources(OpenCLResources *resource)
     clReleaseCommandQueue(resource->queue);
   if (resource->context)
     clReleaseContext(resource->context);
-  if (resource->flat_matrix_host)
-    free(resource->flat_matrix_host);
-  resource->flat_matrix_host = NULL;
-  resource->flat_matrix_bytes = 0;
+  resource->previous_header_buf = NULL;
+  resource->timestamp_buf = NULL;
+  resource->matrix_buf = NULL;
+  resource->matrix_scaled_buf = NULL;
+  resource->target_buf = NULL;
+  resource->result_buf = NULL;
+  resource->pepepow_header_buf = NULL;
+  resource->kernel = NULL;
+  resource->program = NULL;
+  resource->queue = NULL;
+  resource->context = NULL;
+  // Device buffers are gone; force a full upload on the next launch.
+  invalidate_input_cache(resource);
 }
 
 void cleanup_all_opencl_gpus(OpenCLResources *resources, cl_uint device_count)
@@ -1307,119 +1261,37 @@ cl_int run_opencl_pepepow_kernel(OpenCLResources *resource, cl_ulong global_work
     return CL_INVALID_VALUE;
   }
 
-  // Flatten matrix into row-major 1D array
-  const size_t MAT_DIM = 64;
-  const size_t MAT_COUNT = MAT_DIM * MAT_DIM;
-  const size_t MAT_BYTES = MAT_COUNT * sizeof(double);
-  if (!resource->flat_matrix_host || resource->flat_matrix_bytes < MAT_BYTES)
-  {
-    double *new_buf = (double *)realloc(resource->flat_matrix_host, MAT_BYTES);
-    if (!new_buf)
-    {
-      fprintf(stderr, "Failed to allocate host buffer for flattened matrix\n");
-      return CL_OUT_OF_HOST_MEMORY;
-    }
-    resource->flat_matrix_host = new_buf;
-    resource->flat_matrix_bytes = MAT_BYTES;
-  }
-  double *flat_matrix = resource->flat_matrix_host;
-  for (size_t r = 0; r < MAT_DIM; ++r)
-    for (size_t c = 0; c < MAT_DIM; ++c)
-      flat_matrix[r * MAT_DIM + c] = matrix[r][c];
-
-  // Write buffers
-  err = clEnqueueWriteBuffer(resource->queue, resource->pepepow_header_buf,
-                             CL_TRUE, 0, 80, header_template,
-                             0, NULL, NULL);
-  err |= clEnqueueWriteBuffer(resource->queue, resource->matrix_buf,
-                              CL_TRUE, 0, MAT_BYTES, flat_matrix,
-                              0, NULL, NULL);
-  err |= clEnqueueWriteBuffer(resource->queue, resource->target_buf,
-                              CL_TRUE, 0, DOMAIN_HASH_SIZE, target,
-                              0, NULL, NULL);
+  err = write_if_changed(resource, resource->pepepow_header_buf, resource->cache_pepepow_header,
+                         header_template, 80, &resource->cache_pepepow_header_valid);
+  err |= upload_matrix_if_changed(resource, matrix);
+  err |= write_if_changed(resource, resource->target_buf, resource->cache_target,
+                          target, DOMAIN_HASH_SIZE, &resource->cache_target_valid);
   if (err != CL_SUCCESS)
   {
     fprintf(stderr, "Buffer write failed for %s: %d\n", resource->device_name, err);
+    invalidate_input_cache(resource);
     sleep_ms(1000);
-    goto cleanup;
-  }
-
-  // Initialize result buffer to zero
-  OpenCLResult init_result = {0};
-  err = clEnqueueWriteBuffer(resource->queue, resource->result_buf, CL_TRUE,
-                             0, sizeof(OpenCLResult), &init_result,
-                             0, NULL, NULL);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Result buffer write failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
+    return err;
   }
 
   // Set kernel arguments:
   //   0: local_work_size, 1: start_nonce, 2: header_template,
-  //   3: matrix,          4: target,      5: result
+  //   3: matrix,          4: target,      5: result, 6: matrix_scaled
   err = clSetKernelArg(resource->kernel, 0, sizeof(cl_ulong), &local_work_size);
+  err |= clSetKernelArg(resource->kernel, 1, sizeof(cl_ulong), &start_nonce);
+  err |= clSetKernelArg(resource->kernel, 2, sizeof(cl_mem), &resource->pepepow_header_buf);
+  err |= clSetKernelArg(resource->kernel, 3, sizeof(cl_mem), &resource->matrix_buf);
+  err |= clSetKernelArg(resource->kernel, 4, sizeof(cl_mem), &resource->target_buf);
+  err |= clSetKernelArg(resource->kernel, 5, sizeof(cl_mem), &resource->result_buf);
+  err |= clSetKernelArg(resource->kernel, 6, sizeof(cl_mem), &resource->matrix_scaled_buf);
   if (err != CL_SUCCESS)
   {
-    fprintf(stderr, "Arg 0 failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-  err = clSetKernelArg(resource->kernel, 1, sizeof(cl_ulong), &start_nonce);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Arg 1 failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-  err = clSetKernelArg(resource->kernel, 2, sizeof(cl_mem), &resource->pepepow_header_buf);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Arg 2 failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-  err = clSetKernelArg(resource->kernel, 3, sizeof(cl_mem), &resource->matrix_buf);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Arg 3 failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-  err = clSetKernelArg(resource->kernel, 4, sizeof(cl_mem), &resource->target_buf);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Arg 4 failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-  err = clSetKernelArg(resource->kernel, 5, sizeof(cl_mem), &resource->result_buf);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Arg 5 failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
+    fprintf(stderr, "Setting kernel arguments failed for %s: %d\n", resource->device_name, err);
+    return err;
   }
 
-  // Execute kernel
-  err = clEnqueueNDRangeKernel(resource->queue, resource->kernel, 1, NULL,
-                               (const size_t *)&global_work_size,
-                               (const size_t *)&local_work_size,
-                               0, NULL, NULL);
+  err = launch_and_read(resource, global_work_size, local_work_size, result);
   if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "Kernel execution failed for %s: %d\n", resource->device_name, err);
-    sleep_ms(1000);
-    goto cleanup;
-  }
-
-  err = clFinish(resource->queue);
-  if (err != CL_SUCCESS)
-  {
-    fprintf(stderr, "clFinish failed for %s: %d\n", resource->device_name, err);
-    goto cleanup;
-  }
-
-  err = clEnqueueReadBuffer(resource->queue, resource->result_buf, CL_TRUE,
-                            0, sizeof(OpenCLResult), result,
-                            0, NULL, NULL);
-  if (err != CL_SUCCESS)
-    fprintf(stderr, "Read failed for %s: %d\n", resource->device_name, err);
-
-cleanup:
+    invalidate_input_cache(resource);
   return err;
 }

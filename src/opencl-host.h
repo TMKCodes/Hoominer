@@ -44,6 +44,7 @@ struct OpenCLResources
   cl_mem previous_header_buf;
   cl_mem timestamp_buf;
   cl_mem matrix_buf;
+  cl_mem matrix_scaled_buf; /* matrix * 0.0001, read on the kernel hot path */
   cl_mem target_buf;
   cl_mem random_state_buf;
   cl_mem result_buf;
@@ -54,10 +55,27 @@ struct OpenCLResources
   cl_ulong4 random_state;
   char device_name[256];
   cl_uint pci_bus_id;
-  double *flat_matrix_host;
-  size_t flat_matrix_bytes;
   cl_mem pepepow_header_buf;  /* 80-byte header template buffer for PEPEPOW */
+  int debug_telemetry;        /* Emit memory/refcount telemetry (only with --debug) */
+
+  /* Host-side copies of what is currently on the device. Inputs are only
+   * re-uploaded when they change (new job or new difficulty), instead of on
+   * every kernel launch. Invalidated by cleanup_opencl_resources(). */
+  cl_uchar cache_prev_header[32];
+  int cache_prev_header_valid;
+  cl_uchar cache_pepepow_header[80];
+  int cache_pepepow_header_valid;
+  cl_long cache_timestamp;
+  int cache_timestamp_valid;
+  cl_uchar cache_target[32];
+  int cache_target_valid;
+  double cache_matrix[64 * 64];
+  double cache_matrix_scaled[64 * 64];
+  int cache_matrix_valid;
 };
+
+/* Bytes of OpenCLResult the kernels actually write: nonce + hash. */
+#define OPENCL_RESULT_WIRE_SIZE (sizeof(cl_ulong) + 32)
 
 OpenCLResources *initalize_all_opencl_gpus(StratumContext *ctx, cl_uint *device_count);
 cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResources *resource, const unsigned char *kernel, unsigned int kernel_length, const char *kernel_name, const char **required_extensions, size_t num_required_extensions);

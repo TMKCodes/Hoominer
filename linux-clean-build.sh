@@ -1,13 +1,15 @@
 #!/bin/bash
+set -e
 git pull
-make clean && make STATIC=1 -j$(nproc)
-# cd ./algorithms/GPU/CUDA
-# ./compile.sh
-# cd ../../..
+# Embed the OpenCL kernel BEFORE compiling so the binary ships the current kernel.
 cd ./algorithms/GPU/OpenCL/Hoohash/
 xxd -i Hoohash.cl > hoohash_cl_data.inc
 mv hoohash_cl_data.inc ../../../../src/hoohash_cl_data.inc
 cd ../../../../
+make clean && make STATIC=1 -j$(nproc)
+# cd ./algorithms/GPU/CUDA
+# ./compile.sh
+# cd ../../..
 cp ./build/hoominer ./releases/hoominer/hoominer
 chmod +x ./releases/hoominer/hoominer
 cd ./releases/

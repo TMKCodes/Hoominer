@@ -37,6 +37,8 @@ StratumContext *init_stratum_context()
   ctx->sockfd = -1;
   ctx->ssl = NULL;
   ctx->ssl_ctx = NULL;
+  ctx->use_ssl = 0;
+  pthread_mutex_init(&ctx->io_mutex, NULL);
   ctx->ms = NULL;
   ctx->hd = NULL;
   ctx->running = true;
@@ -125,8 +127,10 @@ int start_stratum_connection(StratumContext *ctx, HoominerConfig *config)
     fprintf(stderr, "No valid stratum configuration available.\n");
     return -1;
   }
-  printf("Opening connection to %s, stratum at %d index\n", stratumConfig->pool_ip, ctx->current_stratum_index + 1);
-  ctx->current_stratum_index++;
+  printf("Opening connection to %s:%d (pool %d of %d)\n", stratumConfig->pool_ip, stratumConfig->pool_port,
+         ctx->current_stratum_index % config->stratum_urls_num + 1, config->stratum_urls_num);
+  ctx->current_stratum_index = (ctx->current_stratum_index + 1) % config->stratum_urls_num;
+  ctx->use_ssl = stratumConfig->ssl_enabled ? 1 : 0;
   ctx->sockfd = connect_to_stratum_server(stratumConfig->pool_ip, stratumConfig->pool_port);
   if (ctx->sockfd < 0)
   {
@@ -168,12 +172,8 @@ int start_stratum_connection(StratumContext *ctx, HoominerConfig *config)
   if (strcmp(config->algorithm, "pepepow") == 0)
   {
     const char *en_sub = "{\"id\": 3, \"method\": \"mining.extranonce.subscribe\", \"params\": []}\n";
-    SSL *ssl_conn = stratumConfig->ssl_enabled ? ctx->ssl : NULL;
-    if (ssl_conn)
-      SSL_write(ssl_conn, en_sub, (int)strlen(en_sub));
-    else
-      send(ctx->sockfd, en_sub, strlen(en_sub), 0);
-    printf("Sent mining.extranonce.subscribe\n");
+    if (stratum_send(ctx, en_sub, strlen(en_sub)) == 0)
+      printf("Sent mining.extranonce.subscribe\n");
   }
 
   if (pthread_create(&ctx->recv_thread, NULL, stratum_receive_thread, ctx) != 0)
@@ -279,6 +279,7 @@ void process_stratum_message(json_object *message, StratumContext *ctx, MiningSt
           if (strcmp(ctx->config->algorithm, "pepepow") == 0)
             difficulty /= 65536.0;
           ms->global_target = target_from_pool_difficulty(difficulty, DOMAIN_HASH_SIZE);
+          ms->target_generation++;
           if (ctx->config->debug == 1)
             printf("Received new difficulty %f\n", difficulty);
           pthread_mutex_unlock(&ms->target_mutex);
@@ -306,6 +307,8 @@ void process_stratum_message(json_object *message, StratumContext *ctx, MiningSt
       if (json_object_is_type(extranonce_param, json_type_string))
       {
         const char *new_extranonce = json_object_get_string(extranonce_param);
+        // Mining threads read extranonce under target_mutex.
+        pthread_mutex_lock(&ms->target_mutex);
         // Free old extranonce if any
         if (ms->extranonce)
         {
@@ -317,6 +320,7 @@ void process_stratum_message(json_object *message, StratumContext *ctx, MiningSt
         {
           ms->extranonce = strdup(new_extranonce);
         }
+        pthread_mutex_unlock(&ms->target_mutex);
       }
     }
     else if (!strcmp(method_str, "mining.notify"))
@@ -474,6 +478,7 @@ void process_stratum_message(json_object *message, StratumContext *ctx, MiningSt
             generateHoohashMatrix(header, new_job->matrix);
             ms->job_queue.tail = next_tail;
             ms->new_job_available = 1;
+            ms->job_generation++;
             pthread_cond_broadcast(&ms->job_queue.queue_cond);
             malloc_trim(0);
           }
@@ -566,6 +571,7 @@ void process_stratum_message(json_object *message, StratumContext *ctx, MiningSt
 
           ms->job_queue.tail    = pp_next_tail;
           ms->new_job_available = 1;
+          ms->job_generation++;
           pthread_cond_broadcast(&ms->job_queue.queue_cond);
           malloc_trim(0);
         }
@@ -693,18 +699,32 @@ void *stratum_receive_thread(void *arg)
 
   while (ctx->running)
   {
-    fd_set fds;
-    struct timeval tv = {0, 100000}; // 100ms timeout
-    FD_ZERO(&fds);
-    FD_SET(ctx->sockfd, &fds);
+    // OpenSSL may already hold decrypted bytes that select() cannot see.
+    int ssl_pending = 0;
+    if (ctx->ssl)
+    {
+      pthread_mutex_lock(&ctx->io_mutex);
+      ssl_pending = SSL_pending(ctx->ssl) > 0;
+      pthread_mutex_unlock(&ctx->io_mutex);
+    }
 
-    if (select(ctx->sockfd + 1, &fds, NULL, NULL, &tv) <= 0)
-      continue;
+    if (!ssl_pending)
+    {
+      fd_set fds;
+      struct timeval tv = {0, 100000}; // 100ms timeout
+      FD_ZERO(&fds);
+      FD_SET(ctx->sockfd, &fds);
+
+      if (select(ctx->sockfd + 1, &fds, NULL, NULL, &tv) <= 0)
+        continue;
+    }
 
     int bytes;
     if (ctx->ssl)
     {
+      pthread_mutex_lock(&ctx->io_mutex);
       bytes = SSL_read(ctx->ssl, buffer, BUFFER_SIZE - 1);
+      pthread_mutex_unlock(&ctx->io_mutex);
       if (bytes <= 0)
       {
         fprintf(stderr, "stratum_receive_thread: SSL connection lost or error (%d)\n", bytes);
@@ -790,7 +810,9 @@ void *stratum_receive_thread(void *arg)
 
   json_tokener_free(tok);
 
-  // Cleanup SSL if enabled
+  // Cleanup SSL if enabled. Mining threads may still be running, so take the
+  // I/O lock; stratum_send() refuses to write once ssl is NULL.
+  pthread_mutex_lock(&ctx->io_mutex);
   if (ctx->ssl)
   {
     SSL_shutdown(ctx->ssl);
@@ -799,7 +821,65 @@ void *stratum_receive_thread(void *arg)
     SSL_CTX_free(ctx->ssl_ctx);
     ctx->ssl_ctx = NULL;
   }
+  pthread_mutex_unlock(&ctx->io_mutex);
   return NULL;
+}
+
+/*
+ * Thread-safe write of a complete message to the pool.
+ * Uses TLS when the connection is TLS, and never falls back to a plaintext
+ * send() on a TLS socket (that would corrupt the TLS stream).
+ */
+int stratum_send(StratumContext *ctx, const char *buf, size_t len)
+{
+  if (!ctx || !buf)
+    return -1;
+
+  int rc = 0;
+  size_t off = 0;
+  pthread_mutex_lock(&ctx->io_mutex);
+  if (ctx->use_ssl)
+  {
+    if (!ctx->ssl)
+    {
+      rc = -1;
+    }
+    else
+    {
+      while (off < len)
+      {
+        int n = SSL_write(ctx->ssl, buf + off, (int)(len - off));
+        if (n <= 0)
+        {
+          rc = -1;
+          break;
+        }
+        off += (size_t)n;
+      }
+    }
+  }
+  else
+  {
+    if (ctx->sockfd < 0)
+    {
+      rc = -1;
+    }
+    else
+    {
+      while (off < len)
+      {
+        int n = send(ctx->sockfd, buf + off, (int)(len - off), 0);
+        if (n <= 0)
+        {
+          rc = -1;
+          break;
+        }
+        off += (size_t)n;
+      }
+    }
+  }
+  pthread_mutex_unlock(&ctx->io_mutex);
+  return rc;
 }
 
 int stratum_subscribe(int sockfd, StratumContext *ctx, SSL *ssl)

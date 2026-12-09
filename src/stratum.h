@@ -59,6 +59,10 @@ struct StratumContext
   int sockfd;
   SSL *ssl;         // SSL connection object
   SSL_CTX *ssl_ctx; // SSL context
+  int use_ssl;      // Current connection is TLS; never fall back to plaintext writes
+  // Serializes writes from mining threads and SSL_read in the receive thread.
+  // OpenSSL does not allow concurrent operations on one SSL object.
+  pthread_mutex_t io_mutex;
   const char *worker;
   int current_stratum_index;
   int disable_cpu;
@@ -82,6 +86,7 @@ int start_stratum_connection(StratumContext *ctx, HoominerConfig *config);
 int stratum_subscribe(int sockfd, StratumContext *ctx, SSL *ssl);
 int stratum_authenticate(int sockfd, const char *username, const char *password, SSL *ssl);
 int connect_to_stratum_server(const char *hostname, int port);
+int stratum_send(StratumContext *ctx, const char *buf, size_t len);
 int init_ssl_connection(StratumContext *ctx);
 void process_stratum_message(json_object *message, StratumContext *ctx, MiningState *ms);
 void free_stratum_context(StratumContext *ctx);

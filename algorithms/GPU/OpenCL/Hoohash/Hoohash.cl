@@ -44,7 +44,10 @@ typedef struct {
   uint key[8];
   blake3_chunk_state chunk;
   uchar cv_stack_len;
-  uchar cv_stack[(BLAKE3_MAX_DEPTH + 1) * BLAKE3_OUT_LEN];
+  // Inputs here are at most 80 bytes (a single chunk), so no chaining value is
+  // ever pushed and cv_stack_len stays 0. The full 55-entry stack (1760 bytes
+  // of private memory per work item) is unnecessary.
+  uchar cv_stack[2 * BLAKE3_OUT_LEN];
 } blake3_hasher;
 
 typedef struct {
@@ -653,42 +656,33 @@ double ComplexNonLinear(double x) {
                               floor((x * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0);
   double transformFactorTwo = (x * COMPLEX_TRANSFORM_MULTIPLIER) / 4.0 -
                               floor((x * COMPLEX_TRANSFORM_MULTIPLIER) / 4.0);
-  if (transformFactorOne < 0.33) {
-    if (transformFactorTwo < 0.25) {
-      return MediumComplexNonLinear(x + (1 + transformFactorTwo));
-    } else if (transformFactorTwo < 0.5) {
-      return MediumComplexNonLinear(x - (1 + transformFactorTwo));
-    } else if (transformFactorTwo < 0.75) {
-      return MediumComplexNonLinear(x * (1 + transformFactorTwo));
-    } else {
-      return MediumComplexNonLinear(x / (1 + transformFactorTwo));
-    }
-  } else if (transformFactorOne < 0.66) {
-    if (transformFactorTwo < 0.25) {
-      return IntermediateComplexNonLinear(x + (1 + transformFactorTwo));
-    } else if (transformFactorTwo < 0.5) {
-      return IntermediateComplexNonLinear(x - (1 + transformFactorTwo));
-    } else if (transformFactorTwo < 0.75) {
-      return IntermediateComplexNonLinear(x * (1 + transformFactorTwo));
-    } else {
-      return IntermediateComplexNonLinear(x / (1 + transformFactorTwo));
-    }
+  // Same arithmetic as the reference 3x4 branch tree, but with one call site
+  // per nonlinear function: work items that take different argument branches
+  // re-converge before the expensive transcendental code.
+  double a = 1 + transformFactorTwo;
+  double arg;
+  if (transformFactorTwo < 0.25) {
+    arg = x + a;
+  } else if (transformFactorTwo < 0.5) {
+    arg = x - a;
+  } else if (transformFactorTwo < 0.75) {
+    arg = x * a;
   } else {
-    if (transformFactorTwo < 0.25) {
-      return HighComplexNonLinear(x + (1 + transformFactorTwo));
-    } else if (transformFactorTwo < 0.5) {
-      return HighComplexNonLinear(x - (1 + transformFactorTwo));
-    } else if (transformFactorTwo < 0.75) {
-      return HighComplexNonLinear(x * (1 + transformFactorTwo));
-    } else {
-      return HighComplexNonLinear(x / (1 + transformFactorTwo));
-    }
+    arg = x / a;
   }
+  if (transformFactorOne < 0.33) {
+    return MediumComplexNonLinear(arg);
+  } else if (transformFactorOne < 0.66) {
+    return IntermediateComplexNonLinear(arg);
+  }
+  return HighComplexNonLinear(arg);
 }
 
 double TransformFactor(double x) {
-  const double granularity = 1024.0;
-  return x / granularity - floor(x / granularity);
+  // Multiplying by 2^-10 is bit-identical to dividing by 1024.0 (power-of-two
+  // scaling rounds the same real value), and avoids an fp64 division.
+  const double inv_granularity = 1.0 / 1024.0;
+  return x * inv_granularity - floor(x * inv_granularity);
 }
 
 double ForComplex(double forComplex) {
@@ -758,10 +752,19 @@ int compare_target(uchar *hash, __global uchar *target) {
   return 0;
 }
 
-void HoohashMatrixMultiplication(__global double *mat, const uchar *hashBytes,
-                                 uchar *output, ulong nonce) {
-  uchar vector[64] = {0};
-  double product[64] = {0};
+// Nibble value as double; a constant-cache load instead of an int->fp64
+// conversion (which runs at the slow fp64 rate on most GPUs).
+__constant double NIBBLE_VALUE[16] = {0.0, 1.0, 2.0,  3.0,  4.0,  5.0,  6.0,  7.0,
+                                      8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0};
+
+// mat:        the job matrix (only read on the rare nonlinear path).
+// mat_scaled: mat[k] * 0.0001, precomputed on the host once per job with the
+//             same single IEEE rounding as the reference, read on the hot path.
+void HoohashMatrixMultiplication(__global const double *restrict mat,
+                                 __constant double *mat_scaled,
+                                 const uchar *hashBytes, uchar *output,
+                                 ulong nonce) {
+  double product[64];
   uchar scaledValues[32] = {0};
   __private uchar result[32] = {0};
   uint H[8] = {0};
@@ -772,32 +775,44 @@ void HoohashMatrixMultiplication(__global double *mat, const uchar *hashBytes,
   double hashMod =
       (double)(H[0] ^ H[1] ^ H[2] ^ H[3] ^ H[4] ^ H[5] ^ H[6] ^ H[7]);
   double nonceMod = (nonce & 0xFF);
-  double divider = 0.0001;
   double multiplier = 1234;
-  for (int i = 0; i < 32; i++) {
-    vector[2 * i] = hashBytes[i] >> 4;
-    vector[2 * i + 1] = hashBytes[i] & 0x0F;
+  // vector[2i] = hashBytes[i] >> 4, vector[2i+1] = hashBytes[i] & 0xF.
+  // Packed high-nibble-first into 4 words so the inner loop shifts nibbles out
+  // of a register instead of indexing a private array.
+  ulong words[4];
+  for (int q = 0; q < 4; q++) {
+    ulong w = 0;
+    for (int b = 0; b < 8; b++) {
+      w = (w << 8) | (ulong)hashBytes[q * 8 + b];
+    }
+    words[q] = w;
   }
 
   double sw = 0.0;
   for (int i = 0; i < 64; i++) {
+    double acc = 0.0; // product[i], kept in a register for the whole row
+    ulong w = 0;
     for (int j = 0; j < 64; j++) {
+      if ((j & 15) == 0) {
+        w = words[j >> 4];
+      }
+      double v = NIBBLE_VALUE[(uint)(w >> 60)];
+      w <<= 4;
       if (sw <= 0.02) {
         double matrixScaledByHash = mat[i * 64 + j] * hashMod;
-        double matrixScaledByHashAndVector =
-            matrixScaledByHash * (double)vector[j];
+        double matrixScaledByHashAndVector = matrixScaledByHash * v;
         double input = matrixScaledByHashAndVector + nonceMod;
         double transformedInput = ForComplex(input);
-        double scaledByVector = transformedInput * (double)vector[j];
+        double scaledByVector = transformedInput * v;
         double output = scaledByVector * multiplier;
-        product[i] += output;
+        acc += output;
       } else {
-        double matrixElementScaledByDivider = mat[i * 64 + j] * divider;
-        double output = matrixElementScaledByDivider * (double)vector[j];
-        product[i] += output;
+        double output = mat_scaled[i * 64 + j] * v;
+        acc += output;
       }
-      sw = TransformFactor(product[i]);
+      sw = TransformFactor(acc);
     }
+    product[i] = acc;
   }
   for (int i = 0; i < 64; i += 2) {
     ulong pval = (ulong)product[i] + (ulong)product[i + 1];
@@ -819,8 +834,9 @@ typedef struct {
 
 __kernel void Pepepow_hash(const ulong local_size, const ulong start_nonce,
                            __global const uchar *header_template,
-                           __global double *matrix, __global uchar *target,
-                           volatile __global Result *result) {
+                           __global const double *matrix, __global uchar *target,
+                           volatile __global Result *result,
+                           __constant double *matrix_scaled) {
 #if defined(PAL)
   int workId = get_group_id(0) * local_size + get_local_id(0);
 #else
@@ -853,7 +869,7 @@ __kernel void Pepepow_hash(const ulong local_size, const ulong start_nonce,
 
   /* Matrix multiply */
   uchar final_hash[DOMAIN_HASH_SIZE];
-  HoohashMatrixMultiplication(matrix, first_pass, final_hash, nonce_val);
+  HoohashMatrixMultiplication(matrix, matrix_scaled, first_pass, final_hash, nonce_val);
 
   /* Compare final_hash directly (no reversal), matching the CPU miner which
    * effectively compares final_hash[0] vs target[0] via its double-reversal:
@@ -871,9 +887,10 @@ __kernel void Pepepow_hash(const ulong local_size, const ulong start_nonce,
 
 __kernel void Hoohash_hash(const ulong local_size, const ulong start_nonce,
                            __global uchar *previous_header,
-                           __global long *timestamp, __global double *matrix,
+                           __global long *timestamp, __global const double *matrix,
                            __global uchar *target,
-                           volatile __global Result *result) {
+                           volatile __global Result *result,
+                           __constant double *matrix_scaled) {
 #if defined(PAL)
   int nonceId = get_group_id(0) * local_size + get_local_id(0);
 #else
@@ -892,11 +909,9 @@ __kernel void Hoohash_hash(const ulong local_size, const ulong start_nonce,
     private_previous_header[i] = previous_header[i];
   }
   blake3_hasher_update(&hasher, private_previous_header, DOMAIN_HASH_SIZE);
-  __private long private_timestamp[8];
-  for (int i = 0; i < 8; i++) {
-    private_timestamp[i] = timestamp[i];
-  }
-  blake3_hasher_update(&hasher, private_timestamp, sizeof(long));
+  // timestamp_buf holds exactly one long; reading more is out of bounds.
+  __private long private_timestamp = timestamp[0];
+  blake3_hasher_update(&hasher, &private_timestamp, sizeof(long));
   uchar zeroes[DOMAIN_HASH_SIZE] = {0};
   blake3_hasher_update(&hasher, zeroes, DOMAIN_HASH_SIZE);
   blake3_hasher_update(&hasher, &nonce, sizeof(ulong));
@@ -905,9 +920,7 @@ __kernel void Hoohash_hash(const ulong local_size, const ulong start_nonce,
 
   // Matrix multiplication
   uchar final_hash[DOMAIN_HASH_SIZE];
-  uchar vector[64] = {0};
-  double product[64] = {0};
-  HoohashMatrixMultiplication(matrix, first_pass, final_hash, nonce);
+  HoohashMatrixMultiplication(matrix, matrix_scaled, first_pass, final_hash, nonce);
   // printf("Work item %d incremented nonces_processed\n", nonceId);
   uchar reversed_hash[DOMAIN_HASH_SIZE];
   for (size_t i = 0; i < DOMAIN_HASH_SIZE; i++) {

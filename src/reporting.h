@@ -8,6 +8,8 @@
 #include <pthread.h>
 #endif
 #include <stdint.h>
+#include <inttypes.h>
+#include <time.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +37,7 @@ struct HashrateDisplay
   uint32_t device_count;
   uint32_t device_capacity;
   pthread_mutex_t hashrate_mutex;
+  time_t start_time; /* miner start, for uptime */
   pthread_t display_thread;
   int display_thread_created;
   sig_atomic_t running;

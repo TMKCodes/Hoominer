@@ -131,6 +131,14 @@ struct MiningState
   pthread_mutex_t target_mutex;
   JobQueue job_queue;
   int new_job_available;
+  /* Bumped (under queue_mutex / target_mutex) whenever a new job or a new
+   * difficulty arrives. Mining threads poll these instead of taking locks on
+   * every hash. */
+  volatile unsigned int job_generation;
+  volatile unsigned int target_generation;
+  /* Random per-process offset so separate rigs on the same pool scan
+   * different nonce ranges when the pool assigns no extranonce. */
+  uint64_t nonce_session_base;
 };
 
 struct MiningThread
@@ -145,11 +153,33 @@ uint64_t little_endian_to_uint64(const uint8_t *buffer);
 void smallJobHeader(const uint64_t *ids, uint8_t *headerData);
 int hex_to_bytes(const char *hex, uint8_t *bytes, size_t len);
 void print_hex(const char *label, const uint8_t *data, size_t len);
-int submit_mining_solution(int sockfd, const char *worker, const char *job_id, uint64_t nonce, uint8_t *hash, MiningState *ms, StratumContext *ctx, int reporting_index);
+int submit_mining_solution(const char *worker, const char *job_id, uint64_t nonce, uint8_t *hash, MiningState *ms, StratumContext *ctx, int reporting_index);
 void *mining_cpu_thread(void *arg);
 void *mining_opencl_thread(void *arg);
 void *mining_cuda_thread(void *arg);
 int start_mining_threads(StratumContext *ctx, MiningState *ms);
+
+/* Shared helpers for mining threads. */
+double mining_now_ms(void);
+int mining_snapshot_target(MiningState *ms, uint8_t out[DOMAIN_HASH_SIZE], unsigned int *generation);
+/* A device's private nonce slice: nonces base .. base + size - 1. */
+typedef struct
+{
+  uint64_t base;
+  uint64_t size;  /* > 0 */
+  uint64_t start; /* offset to begin scanning at */
+} NonceRegion;
+NonceRegion mining_nonce_region(StratumContext *ctx, int slot);
+NonceRegion mining_nonce_region32(StratumContext *ctx, int slot);
+int mining_nonce_follow(NonceRegion *current, int *have_region, uint64_t *pos,
+                        NonceRegion fresh, uint64_t first_offset);
+uint64_t mining_nonce_take(const NonceRegion *region, uint64_t *pos, uint64_t count);
+uint64_t mining_autotune_batch(uint64_t current, uint64_t granularity, uint64_t max_size,
+                               double elapsed_ms, int target_ms);
 void process_stratum_message(json_object *message, StratumContext *ctx, MiningState *ms);
+
+/* Offline Hoohash benchmark: verifies every GPU against the CPU reference and
+ * measures hashrate per device. Returns 0 when all devices verified. */
+int run_hoohash_benchmark(StratumContext *ctx, int seconds);
 
 #endif

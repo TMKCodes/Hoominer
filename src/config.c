@@ -14,12 +14,15 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
   config->disable_opencl = false;
   config->disable_cuda = false;
   config->disable_opencl_cache = false;
-  config->opencl_reset_interval = 60;
+  config->opencl_reset_interval = 0;
   config->list_gpus = false;
+  config->benchmark = false;
+  config->benchmark_seconds = 20;
   config->cpu_threads = 0;
   config->debug = false;
   config->opencl_optimization_level = 2;
   config->gpu_work_multiplier = 1;
+  config->gpu_batch_ms = 50;
   config->selected_gpus_num = 0;
   config->build_options = NULL;
   config->stratum_urls_num = 0;
@@ -38,7 +41,7 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
 
     if (!strcmp(argv[i], "--user") && i + 1 < argc)
       config->username = argv[++i];
-    else if (!strcmp(argv[i], "--pass") && i + 1 < argc)
+    else if ((!strcmp(argv[i], "--pass") || !strcmp(argv[i], "--password")) && i + 1 < argc)
       config->password = argv[++i];
     else if (!strcmp(argv[i], "--algorithm") && i + 1 < argc)
       config->algorithm = argv[++i];
@@ -46,6 +49,8 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
       config->opencl_optimization_level = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--gpu-work-multiplier") && i + 1 < argc)
       config->gpu_work_multiplier = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--gpu-batch-ms") && i + 1 < argc)
+      config->gpu_batch_ms = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--disable-cpu"))
       config->disable_cpu = true;
     else if (!strcmp(argv[i], "--disable-gpu"))
@@ -60,6 +65,12 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
       config->disable_cuda = true;
     else if (!strcmp(argv[i], "--list-gpus"))
       config->list_gpus = true;
+    else if (!strcmp(argv[i], "--benchmark"))
+    {
+      config->benchmark = true;
+      if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')
+        config->benchmark_seconds = atoi(argv[++i]);
+    }
     else if (!strcmp(argv[i], "--debug"))
       config->debug = true;
     else if (!strcmp(argv[i], "--api-port") && i + 1 < argc)
@@ -129,6 +140,15 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
         }
         *colon = '\0';
 
+        char *port_end = NULL;
+        long port = strtol(colon + 1, &port_end, 10);
+        if (url[0] == '\0' || port_end == colon + 1 || (*port_end != '\0' && *port_end != '/') || port < 1 || port > 65535)
+        {
+          fprintf(stderr, "Invalid stratum URL '%s': expected stratum+tcp://host:port with a port between 1 and 65535\n", token);
+          free(url);
+          exit(1);
+        }
+
         stratum->pool_ip = malloc(strlen(url) + 1);
         if (!stratum->pool_ip)
         {
@@ -138,7 +158,7 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
         }
         strcpy(stratum->pool_ip, url);
 
-        stratum->pool_port = atoi(colon + 1);
+        stratum->pool_port = (int)port;
         config->stratum_urls_num++;
         free(url);
         i++; // Move to the next argument
@@ -190,16 +210,18 @@ void show_config(char **argv)
   printf("--disable-gpu\t\t\t\tDisable GPU mining completely.\n");
   printf("--disable-opencl\t\t\tDisable OpenCL mining.\n");
   printf("--disable-opencl-cache\t\tDisable OpenCL driver kernel cache (best-effort).\n");
-  printf("--opencl-reset-interval <seconds>\tReset OpenCL context periodically (default 60s, 0 to disable).\n");
+  printf("--opencl-reset-interval <seconds>\tReset OpenCL context and recompile kernel every N seconds (default 0 = never).\n");
   printf("--disable-cuda\t\t\t\tDisable CUDA mining.\n");
   printf("--debug\t\t\t\t\tMore information displayed.\n");
   printf("\nCPU parameters: \n");
   printf("--cpu-threads <thread-count>\t\tSelect how many CPU threads to create.\n");
   printf("\nGPU parameters: \n");
   printf("--list-gpus\t\t\t\tList gpu bus id's.\n");
+  printf("--benchmark [seconds]\t\t\tCheck each GPU against the CPU reference and measure hashrate offline (default 20 s per device, hoohash only).\n");
   printf("--gpu-ids <bus-id list>\t\t\tSelect which GPU's to use, separate bus id's with comma (if not specified all devices will be used).\n");
   printf("--opencl-o <level>\t\t\tSelect OpenCL compile time optimization level.\n");
-  printf("--gpu-work-multiplier <level>\t\tSelect multiplier for OpenCL global work size or Nvidia blocks size.\n");
+  printf("--gpu-work-multiplier <level>\t\tMultiplier for the initial GPU batch size (OpenCL global work size / CUDA grid size).\n");
+  printf("--gpu-batch-ms <ms>\t\t\tAuto-tune GPU batch size so one kernel launch takes about this long (default 50, 0 = off).\n");
   printf("\nAPI parameters: \n");
   printf("--api-port <port>\t\t\tSelect port for API.\n");
   printf("--api-disabled\t\t\t\tDisable API.\n");

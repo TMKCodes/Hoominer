@@ -17,6 +17,7 @@ set(HOOMINER_SRC
   src/config.c
   src/datatypes.c
   src/hoominer.c
+  src/hoohash_cl_data.c
   src/miner-hoohash.c
   src/miner-pepepow.c
   src/opencl-host.c
