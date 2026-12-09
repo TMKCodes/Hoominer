@@ -44,7 +44,7 @@ struct OpenCLResources
   cl_mem previous_header_buf;
   cl_mem timestamp_buf;
   cl_mem matrix_buf;
-  cl_mem matrix_scaled_buf; /* matrix * 0.0001, read on the kernel hot path */
+  cl_mem matrix_scaled_buf; /* (matrix * 0.0001) * v for v = 0..15, read on the kernel hot path */
   cl_mem target_buf;
   cl_mem random_state_buf;
   cl_mem result_buf;
@@ -70,7 +70,7 @@ struct OpenCLResources
   cl_uchar cache_target[32];
   int cache_target_valid;
   double cache_matrix[64 * 64];
-  double cache_matrix_scaled[64 * 64];
+  double cache_matrix_scaled[64 * 64 * 16]; /* [k][v] = (matrix[k] * 0.0001) * v */
   int cache_matrix_valid;
 };
 

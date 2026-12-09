@@ -1096,10 +1096,12 @@ static cl_int write_if_changed(OpenCLResources *resource, cl_mem buf, void *cach
 }
 
 /*
- * Upload the job matrix and its pre-scaled copy (mat * HOOHASH_DIVIDER, used on
- * the kernel's hot path) when the matrix changes. A plain IEEE double multiply
- * on the host rounds exactly like the reference implementation's per-element
- * `mat[i][j] * divider`, so the hash is unchanged.
+ * Upload the job matrix and its linear-term table when the matrix changes:
+ * table[16 * k + v] = (mat[k] * HOOHASH_DIVIDER) * v for v = 0..15, the
+ * reference's `mat[i][j] * divider * (double)vector[j]` (evaluated left to
+ * right). Plain IEEE double multiplies on the host round exactly like the
+ * reference, so the hash is unchanged. The kernel's linear step is then one
+ * table load and one add, with no fp64 multiply.
  */
 #define HOOHASH_DIVIDER 0.0001
 static cl_int upload_matrix_if_changed(OpenCLResources *resource, double matrix[64][64])
@@ -1109,7 +1111,11 @@ static cl_int upload_matrix_if_changed(OpenCLResources *resource, double matrix[
     return CL_SUCCESS;
   memcpy(resource->cache_matrix, matrix, sizeof(resource->cache_matrix));
   for (size_t k = 0; k < 64 * 64; k++)
-    resource->cache_matrix_scaled[k] = resource->cache_matrix[k] * HOOHASH_DIVIDER;
+  {
+    double scaled = resource->cache_matrix[k] * HOOHASH_DIVIDER;
+    for (int v = 0; v < 16; v++)
+      resource->cache_matrix_scaled[16 * k + v] = scaled * (double)v;
+  }
   cl_int err = clEnqueueWriteBuffer(resource->queue, resource->matrix_buf, CL_FALSE, 0,
                                     sizeof(resource->cache_matrix), resource->cache_matrix, 0, NULL, NULL);
   err |= clEnqueueWriteBuffer(resource->queue, resource->matrix_scaled_buf, CL_FALSE, 0,

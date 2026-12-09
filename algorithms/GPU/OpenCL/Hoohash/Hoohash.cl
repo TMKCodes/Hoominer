@@ -829,11 +829,12 @@ inline void hoohash_advance(uint *k, double *acc, ulong *prev, ulong *s0,
   *k = kk + 1u;
 }
 
-// mat:        the job matrix (only read on the rare nonlinear path).
-// mat_scaled: mat[k] * 0.0001, precomputed on the host once per job with the
-//             same single IEEE rounding as the reference, read on the hot path.
+// mat:     the job matrix (only read on the rare nonlinear path).
+// mat_tab: mat_tab[16 * k + v] = (mat[k] * 0.0001) * v for v = 0..15, the
+//          reference's linear term with the same two IEEE roundings,
+//          precomputed on the host once per job (512 KB), read on the hot path.
 void HoohashMatrixMultiplication(__global const double *restrict mat,
-                                 __constant double *mat_scaled,
+                                 __global const double *restrict mat_tab,
                                  const uchar *hashBytes, uchar *output,
                                  ulong nonce) {
   __private uchar result[32];
@@ -861,9 +862,6 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
   bool nl = true; // TransformFactor(0.0) <= 0.02
   uint k = 0;
   while (k < HOOHASH_STEPS) {
-    // mat_scaled[k] is loaded one step ahead, so the load latency overlaps a
-    // whole step instead of stalling the dependent fp64 chain every step.
-    double ms_next = mat_scaled[k];
     for (uint it = 0; it < NL_BATCH && k < HOOHASH_STEPS; it++) {
       uint nib = hoohash_nibble(k, w0, w1, w2, w3);
       // A nonlinear step with v == 0 adds ForComplex(nonceMod) * 0 * 1234 =
@@ -871,10 +869,7 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
       // as the linear formula mat_scaled * 0, so it stays in this loop.
       if (nl && nib != 0u)
         break;
-      double ms = ms_next;
-      ms_next = mat_scaled[min(k + 1u, HOOHASH_STEPS - 1u)];
-      double v = NIBBLE_VALUE[nib];
-      double out = ms * v;
+      double out = mat_tab[16u * k + nib];
       acc += out;
       nl = hoohash_nl_needed(acc);
       hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
@@ -948,13 +943,12 @@ typedef struct {
   // with its result, and the owner reads it back from the slot it queued in.
   double in[3][HOOHASH_WG_MAX];
   uint hw[8][HOOHASH_WG_MAX]; // hash words H[i] per lane (nibble source)
-  double nv[16]; // nibble values as double
   uint cnt[2][4]; // per batch parity: bucket sizes and active lanes
 } hoohash_nl_queue;
 
 // Every work item of the work-group must call this (it has barriers).
 void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
-                                   __constant double *mat_scaled,
+                                   __global const double *restrict mat_tab,
                                    const uchar *hashBytes, uchar *output,
                                    ulong nonce, __local hoohash_nl_queue *q) {
   __private uchar result[32];
@@ -982,9 +976,6 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
   for (int i = 0; i < 8; i++)
     q->hw[i][lid] = H[i];
   __local const uint *hwl = &q->hw[0][lid];
-  // Strided: the work-group may have fewer than 16 work items.
-  for (uint i = lid; i < 16u; i += lsz)
-    q->nv[i] = NIBBLE_VALUE[i];
 #define HNIB(kk) ((hwl[(((kk) >> 3) & 7u) * HOOHASH_WG_MAX] >> (28u - 4u * ((kk) & 7u))) & 15u)
   for (uint i = lid; i < 8u; i += lsz)
     q->cnt[i >> 2][i & 3u] = 0u;
@@ -997,19 +988,22 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
   uint parity = 0;
   for (;;) {
     if (k < HOOHASH_STEPS) {
-      double ms_next = mat_scaled[k];
+      // The next step's nibble and table entry are loaded one step ahead, so
+      // the load latency overlaps a whole step.
+      uint nib = HNIB(k);
+      double t = mat_tab[16u * k + nib];
       for (uint it = 0; it < NL_BATCH_WG && k < HOOHASH_STEPS; it++) {
-        uint nib = HNIB(k);
         // v == 0 nonlinear steps add exactly +0 (see HoohashMatrixMultiplication).
         if (nl && nib != 0u)
           break;
-        double ms = ms_next;
-        ms_next = mat_scaled[min(k + 1u, HOOHASH_STEPS - 1u)];
-        double v = q->nv[nib];
-        double out = ms * v;
-        acc += out;
+        uint kn = min(k + 1u, HOOHASH_STEPS - 1u);
+        uint nib_n = HNIB(kn);
+        double t_n = mat_tab[16u * kn + nib_n];
+        acc += t;
         nl = hoohash_nl_needed(acc);
         hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
+        nib = nib_n;
+        t = t_n;
       }
     }
     __local uint *c = q->cnt[parity];
@@ -1086,7 +1080,7 @@ __kernel void Pepepow_hash(const ulong local_size, const ulong start_nonce,
                            __global const uchar *header_template,
                            __global const double *matrix, __global uchar *target,
                            volatile __global Result *result,
-                           __constant double *matrix_scaled) {
+                           __global const double *restrict matrix_scaled) {
 #if defined(PAL)
   int workId = get_group_id(0) * local_size + get_local_id(0);
 #else
@@ -1164,7 +1158,7 @@ __kernel HOOHASH_KERNEL_ATTR void Hoohash_hash(const ulong local_size, const ulo
                            __global long *timestamp, __global const double *matrix,
                            __global uchar *target,
                            volatile __global Result *result,
-                           __constant double *matrix_scaled) {
+                           __global const double *restrict matrix_scaled) {
 #if defined(PAL)
   int nonceId = get_group_id(0) * local_size + get_local_id(0);
 #else
