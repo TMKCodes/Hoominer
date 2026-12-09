@@ -31,4 +31,4 @@ Check this list before trying an idea, so dead ends are not repeated.
 - Skip v == 0 steps (acc + 0 == acc exactly): 1/16 of the steps.
 - Nonlinear path: share one sincos between the Medium and Intermediate branches (only exact if OCML sin and sincos agree bit for bit, so verification has to decide).
 - Matrix reads are now per-lane gathers (lanes sit at different k): try copying mat_scaled to LDS.
-- Note: ~2.5 GH/s on this card would mean ~1e13 chain steps/s, above the card's fp32 peak (~5e12 FMA/s), so that figure must be for a different algorithm or unit.
+- Target: another miner reaches +10 MH/s on this card (the earlier "2.5 GH/s" was a typo), so ~25% above run #2.
