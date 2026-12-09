@@ -37,9 +37,21 @@ Check this list before trying an idea, so dead ends are not repeated.
 
 ## Ideas not yet tried (most promising first)
 
-- Work-group size (64/128) not tried yet.
-- Host-side table T[k][v] = mat_scaled[k]*v (512 KB, same single rounding) removes the per-step fp64 mul and the nibble->double load; only the fp64 add is left on the hot path.
-- Skip v == 0 steps (acc + 0 == acc exactly): 1/16 of the steps.
-- Nonlinear path: share one sincos between the Medium and Intermediate branches (only exact if OCML sin and sincos agree bit for bit, so verification has to decide).
-- Matrix reads are now per-lane gathers (lanes sit at different k): try copying mat_scaled to LDS.
-- Target: another miner reaches +10 MH/s on this card (the earlier "2.5 GH/s" was a typo), so ~4x above run #4.
+- Target: another miner reaches +10 MH/s on this card, ~2x above run #11.
+- Linear loop is now the larger cost (~70 instructions/step, ISA via `-save-temps` build option in a scratch
+  pyopencl build). The `hoohash_nibble` 4-way select compiles to divergent branches (v_cmpx/s_cbranch): keep the
+  hash nibbles in LDS (32 B per lane, prefetched like mat_scaled) or a rolling register instead.
+- Several nonlinear rounds per batch: after a High step (adds ~1e-5) or another tiny add, the next step is
+  nonlinear again (runs average 1.7), and that lane now waits a whole NL_BATCH_WG of linear steps. Loop the
+  queue/evaluate/apply stage while enough lanes need it again.
+- Bucket by the argument branch too (x/a is an fp64 division taken by 25% of inputs) or by Medium vs
+  Intermediate exp, inside the existing buckets.
+- Host-side table T[k][v] = mat_scaled[k]*v (512 KB, same single rounding) removes the per-step fp64 mul and the
+  nibble->double load; only the fp64 add is left on the hot path.
+- Work-group size 128 / 64 with the LDS queue (needs a host change: local size is the device max, 256).
+- Lanes that finish their hash early idle until the work-group is done; refilling them with new nonces needs
+  host changes (nonce accounting). Simulation says only ~+4% on top of the queue.
+- cl_khr_subgroups is available (OpenCL C 2.0 only; the miner builds with -cl-std=CL1.2): a wave vote could end
+  the linear loop adaptively.
+- Dead ends so far: building the nibble double from bits or converting (double)nib (slower than the
+  NIBBLE_VALUE load), NL_BATCH far from 32 in the per-lane path, NL_BATCH_WG below 12.
