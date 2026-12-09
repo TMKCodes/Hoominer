@@ -910,6 +910,136 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
   blake3_hasher_finalize(&hasher, output, DOMAIN_HASH_SIZE);
 }
 
+// Work-group version of the matrix step. The nonlinear step is shared by the
+// whole work-group instead of each wave: lanes that need it queue their
+// ForComplex input in local memory, bucketed by which nonlinear function it
+// will take (Medium | Intermediate | High), and the work-group evaluates the
+// queue densely packed. Waves then get full lanes of mostly one function,
+// instead of running every function's code for a few lanes each. Exact:
+// ForComplex runs unchanged on the same input; the bucket only decides which
+// lane computes it.
+#ifndef HOOHASH_WG_MAX
+#define HOOHASH_WG_MAX 256
+#endif
+#ifndef NL_BATCH_WG
+#define NL_BATCH_WG 16
+#endif
+
+typedef struct {
+  double in[3][HOOHASH_WG_MAX]; // ForComplex inputs per bucket
+  double res[HOOHASH_WG_MAX];   // ForComplex results, by owner lane
+  ushort own[3][HOOHASH_WG_MAX];
+  uint cnt[2][4]; // per batch parity: bucket sizes and active lanes
+} hoohash_nl_queue;
+
+// Every work item of the work-group must call this (it has barriers).
+void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
+                                   __constant double *mat_scaled,
+                                   const uchar *hashBytes, uchar *output,
+                                   ulong nonce, __local hoohash_nl_queue *q) {
+  __private uchar result[32];
+  uint H[8];
+  for (int i = 0; i < 8; i++) {
+    H[i] = ((uint)hashBytes[i * 4] << 24) | ((uint)hashBytes[i * 4 + 1] << 16) |
+           ((uint)hashBytes[i * 4 + 2] << 8) | (uint)hashBytes[i * 4 + 3];
+  }
+  double hashMod =
+      (double)(H[0] ^ H[1] ^ H[2] ^ H[3] ^ H[4] ^ H[5] ^ H[6] ^ H[7]);
+  double nonceMod = (nonce & 0xFF);
+  double multiplier = 1234;
+  ulong words[4];
+  for (int qq = 0; qq < 4; qq++) {
+    ulong w = 0;
+    for (int b = 0; b < 8; b++) {
+      w = (w << 8) | (ulong)hashBytes[qq * 8 + b];
+    }
+    words[qq] = w;
+  }
+  ulong w0 = words[0], w1 = words[1], w2 = words[2], w3 = words[3];
+
+  const uint lid = (uint)get_local_id(0);
+  const uint lsz = (uint)get_local_size(0);
+  for (uint i = lid; i < 8u; i += lsz)
+    q->cnt[i >> 2][i & 3u] = 0u;
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  ulong s0 = 0, s1 = 0, s2 = 0, s3 = 0, prev = 0;
+  double acc = 0.0; // product[k >> 6]
+  bool nl = true;   // TransformFactor(0.0) <= 0.02
+  uint k = 0;
+  uint parity = 0;
+  for (;;) {
+    if (k < HOOHASH_STEPS) {
+      double ms_next = mat_scaled[k];
+      for (uint it = 0; it < NL_BATCH_WG && k < HOOHASH_STEPS; it++) {
+        uint nib = hoohash_nibble(k, w0, w1, w2, w3);
+        // v == 0 nonlinear steps add exactly +0 (see HoohashMatrixMultiplication).
+        if (nl && nib != 0u)
+          break;
+        double ms = ms_next;
+        ms_next = mat_scaled[min(k + 1u, HOOHASH_STEPS - 1u)];
+        double v = NIBBLE_VALUE[nib];
+        double out = ms * v;
+        acc += out;
+        nl = hoohash_nl_needed(acc);
+        hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
+      }
+    }
+    __local uint *c = q->cnt[parity];
+    bool need = k < HOOHASH_STEPS && nl;
+    double v = 0.0;
+    if (k < HOOHASH_STEPS)
+      atomic_inc(&c[3]);
+    if (need) {
+      v = NIBBLE_VALUE[hoohash_nibble(k, w0, w1, w2, w3)];
+      double matrixScaledByHash = mat[k] * hashMod;
+      double matrixScaledByHashAndVector = matrixScaledByHash * v;
+      double input = matrixScaledByHashAndVector + nonceMod;
+      // Same transformFactorOne as ComplexNonLinear, only used to pick a bucket.
+      double t1 = (input * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0 -
+                  floor((input * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0);
+      uint b = t1 < 0.33 ? 0u : (t1 < 0.66 ? 1u : 2u);
+      uint idx = atomic_inc(&c[b]);
+      q->in[b][idx] = input;
+      q->own[b][idx] = (ushort)lid;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint nM = c[0], nI = c[1], nH = c[2], nA = c[3];
+    // The other parity's counters were last read before the previous barrier
+    // and are next incremented after the coming one.
+    for (uint i = lid; i < 4u; i += lsz)
+      q->cnt[parity ^ 1u][i] = 0u;
+    if (nA == 0u)
+      break; // uniform: every lane read the same counters
+    uint total = nM + nI + nH;
+    for (uint j = lid; j < total; j += lsz) {
+      uint b = j < nM ? 0u : (j < nM + nI ? 1u : 2u);
+      uint idx = j - (b == 0u ? 0u : (b == 1u ? nM : nM + nI));
+      q->res[q->own[b][idx]] = ForComplex(q->in[b][idx]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (need) {
+      double transformedInput = q->res[lid];
+      double scaledByVector = transformedInput * v;
+      double out = scaledByVector * multiplier;
+      acc += out;
+      nl = hoohash_nl_needed(acc);
+      hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
+    }
+    parity ^= 1u;
+  }
+  for (int i = 0; i < 8; i++) {
+    result[i] = hashBytes[i] ^ (uchar)(s0 >> (56 - 8 * i));
+    result[8 + i] = hashBytes[8 + i] ^ (uchar)(s1 >> (56 - 8 * i));
+    result[16 + i] = hashBytes[16 + i] ^ (uchar)(s2 >> (56 - 8 * i));
+    result[24 + i] = hashBytes[24 + i] ^ (uchar)(s3 >> (56 - 8 * i));
+  }
+  blake3_hasher hasher;
+  blake3_hasher_init(&hasher);
+  blake3_hasher_update(&hasher, result, DOMAIN_HASH_SIZE);
+  blake3_hasher_finalize(&hasher, output, DOMAIN_HASH_SIZE);
+}
+
 typedef struct {
   ulong nonce;
   uchar hash[32];
@@ -1001,9 +1131,16 @@ __kernel void Hoohash_hash(const ulong local_size, const ulong start_nonce,
   uchar first_pass[DOMAIN_HASH_SIZE];
   blake3_hasher_finalize(&hasher, first_pass, DOMAIN_HASH_SIZE);
 
-  // Matrix multiplication
+  // Matrix multiplication. The work-group version needs a local queue entry
+  // per work item; larger work-groups use the per-work-item version. The
+  // branch is uniform for the whole launch.
+  __local hoohash_nl_queue nl_queue;
   uchar final_hash[DOMAIN_HASH_SIZE];
-  HoohashMatrixMultiplication(matrix, matrix_scaled, first_pass, final_hash, nonce);
+  if (get_local_size(0) <= HOOHASH_WG_MAX)
+    HoohashMatrixMultiplicationWG(matrix, matrix_scaled, first_pass, final_hash,
+                                  nonce, &nl_queue);
+  else
+    HoohashMatrixMultiplication(matrix, matrix_scaled, first_pass, final_hash, nonce);
   // printf("Work item %d incremented nonces_processed\n", nonceId);
   uchar reversed_hash[DOMAIN_HASH_SIZE];
   for (size_t i = 0; i < DOMAIN_HASH_SIZE; i++) {
