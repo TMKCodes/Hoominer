@@ -72,6 +72,119 @@ Check this list before trying an idea, so dead ends are not repeated.
   unroll); host table T[k][v] = mat_scaled[k]*v (512 KB global) at 256 items: 5.13 without, 5.39 with a one-step
   prefetch vs 5.28 (+2%, needs a host buffer change; not retested at 1024).
 
+## Tunables and gates (audit for the auto-tuner, after run #35)
+
+Every tunable is exact for any value in its range: it changes scheduling or code generation, never the
+arithmetic of a hash. Out-of-range values are now `#error`s in the kernel.
+
+| Setting | Where | Range | Exact? / assumption |
+|---|---|---|---|
+| `HOOHASH_WG_MAX` | kernel (host passes it) | 1..1024 | Exact. LDS = 56*n + 32 bytes must fit `CL_DEVICE_LOCAL_MEM_SIZE`, otherwise the build or launch fails (the device is skipped, no wrong hashes). Work-groups above it take the per-work-item path. |
+| `HOOHASH_WG_LIMIT` | kernel | 1..1024 | Exact. Size declared with `amdgpu_flat_work_group_size` (default `HOOHASH_WG_MAX`); the host also caps the local size to it. Only needed to reach the fallback on AMD. |
+| `HOOHASH_WG_PATH` | kernel | 0/1 | Exact. 0 compiles out the work-group path (no LDS). |
+| `NL_BATCH_WG` | kernel | >= 1 | Exact. 0 would hang: lanes that do not need the nonlinear step never advance. |
+| `NL_BATCH` | kernel | >= 1 | Exact; same hang at 0. Per-work-item path only (both kernels). |
+| `HOOHASH_MAX_VGPR` | kernel | 0 = off, > 0 | Exact (register allocation only). AMD only. |
+| `HOOHASH_RDNA` | host, kernel | 0/1 | Exact: only selects defaults (1024 / 64 VGPRs / 13). Ignored unless `__AMDGCN__`. |
+| local size | host | 1..limit | Exact for any size; the host caps it at `min(CL_KERNEL_WORK_GROUP_SIZE, limit)` and halves on `CL_INVALID_WORK_GROUP_SIZE`. Below `HOOHASH_WG_MAX` it wastes LDS (slower), above it means the fallback path. |
+| global size | host (`mining_autotune_batch`) | multiple of local | Exact. |
+
+Gates:
+- `__AMDGCN__`/`__AMDGPU__`: kernel attributes (VGPR cap, flat work-group size), RDNA defaults, and `HNIB`
+  via `__builtin_amdgcn_ubfe`. The generic `HNIB` relies on OpenCL masking shift counts to 5 bits (spec
+  behaviour), so both forms are exact.
+- Host: device name `gfx1xxx` (7+ chars) means RDNA. NVIDIA gets no `-O` flag. Pepepow on NVIDIA without
+  user options has the rounding/FP_CONTRACT pragmas stripped, which allows FMA contraction (a pre-existing
+  correctness risk for Pepepow only, not Hoohash).
+- `PAL`: never defined by the host. If it were, nonce ids would come from the `local_size` argument, which must
+  equal the real local size (it does).
+- Not tunable, but device-dependent: the GPU must match the CPU reference's libm. `sin` == `sincos` (#5) was
+  proven only for AMD's OCML. On another vendor only the bench verify proves the hashes. Build flags such as
+  `-cl-fast-relaxed-math`, `-cl-mad-enable` or `-cl-unsafe-math-optimizations` break exactness, so a tuner
+  must only emit the `-D` options above.
+
+Fixed in this audit:
+- Non-AMD devices never ran the work-group path: nothing declared the kernel's limit, so the driver reported
+  `CL_KERNEL_WORK_GROUP_SIZE` up to 1024, above `HOOHASH_WG_MAX` 256, and every launch took the slow
+  per-work-item path. The host now passes `-DHOOHASH_WG_MAX` (RDNA 1024, else 256, halved until the LDS
+  fits) and caps the local size to it. Not measurable on this card (AMD always had the attribute).
+- `NL_BATCH` was shared by Pepepow and the Hoohash fallback. Pepepow now uses the same matrix step (see
+  "Pepepow on the work-group path"), so the options apply to both kernels and each is tuned separately.
+- Host-chosen options are added only when building `Hoohash_hash` or `Pepepow_hash`; the build options buffer grew to
+  1 KB and a build fails cleanly if they do not fit.
+
+Verification sweep (bench, `-s 5`, `-O2` plus the options; one 5 s run each, so rates are a screen only,
+the batch autotuner's outliers included). All passed the full verify (4117 checks):
+
+| Options | MH/s |
+|---|---|
+| `HOOHASH_RDNA=0` (generic: 256 items, no cap, NL_BATCH_WG 16) | 5.90 |
+| `WG_MAX` 256 / 512 / 768 / 1000 / 1024 | 5.93 / 7.09 / 7.05 / 7.54 / 7.53 |
+| `MAX_VGPR` 0 / 48 / 56 / 64 / 80 | 6.47 / 6.71 / 7.50 / 7.55 / 6.37 |
+| `NL_BATCH_WG` 10..20 | 7.28, 7.42, 7.48, 7.64, 7.52, 7.44, 7.42, 7.17, 6.53, 6.02, 7.12 |
+| `NL_BATCH_WG=1` | 2.10 |
+| `WG_MAX=256 WG_LIMIT=512` (local 512: fallback path) | 4.30 |
+| `WG_MAX=256 WG_LIMIT=1024 MAX_VGPR=0` (local 1024: fallback) | 3.29 |
+| `WG_PATH=0` (fallback for every launch and the single-nonce check) | 4.22 |
+| `WG_PATH=0 NL_BATCH=1` / `WG_PATH=0 NL_BATCH=64 RDNA=0` | 0.93 / 3.33 |
+| `WG_MAX=100 RDNA=0` (not a multiple of the wave size) | 3.04 |
+
+Coverage gap (closed by the lane check below): the single-nonce check launches 1-item work-groups, so it
+exercises lane 0 of the work-group path only, and a batch launch reports only its winner. Test with
+deliberately wrong kernels: lanes >= 512 wrong was caught by the 1/256-target batch check, but one wrong
+lane (777 of 1024) passed every check.
+
+Lane check (`bench_verify_lanes`, in `--benchmark` and the tuner): the CPU hashes 4 x local nonces and finds
+one, m, that is the minimum within local - 1 nonces on both sides; one-work-group launches starting at
+m - local + 1 .. m with the target at m's hash must all report m with the CPU's hash, so m is computed on
+every lane position, and a wrong hash below the target in any other lane is reported instead. Catches the
+one-wrong-lane kernel (reported on lane 329, where lane 777's wrong hash won). `--benchmark` sweeps all
+1024 positions on job 0 and every 16th on job 1 (+1089 checks, ~5 s); the tuner's quick check every 32nd.
+
+## Auto-tuner (`--gpu-autotune`, default auto)
+
+Per GPU model + driver + kernel source + user build options (cache key; result in `hoominer-tune.json`):
+build variants, quick-check each against the CPU (batch checks, 33 lane positions, 32 single nonces), time
+1 s each (median of ~40 ms launches), then: work-group size (VGPR cap 64 on AMD) and the per-work-item path ->
+VGPR caps 0 / 80 for the best two sizes (AMD) -> NL_BATCH_WG descent (+-2, +-1) on the best three builds ->
+VGPR cap +-8 steps (AMD). The winner must beat the untuned default by 1% in 3 interleaved 1.5 s rounds, then
+pass the full `--benchmark` verify. Macros in `--opencl-build-options` are never changed. bench.py passes
+`--gpu-autotune off` (kernel experiments measure fixed settings).
+
+- NL_BATCH_WG is now a kernel argument (0 = compiled default), so the batch search needs no rebuilds
+  (a build is ~6 s on this driver). A/B, scratch harness at 1024 items: constant 7.554, argument 7.543 MH/s
+  (5 alternating 2 s runs each; ranges overlap).
+- gfx1032 result (105 s, 13 builds, none failed the check): the defaults are best. Best other build in the
+  1 s screen was 1024 items / 56 VGPRs (7.60 vs 7.57), which lost the confirmation (-1.2%), so nothing
+  changed. Screens: 256 items 6.16, 512 6.96, 768 6.99 (80 VGPRs 6.99, uncapped 5.92), 1024 uncapped 6.61,
+  1024/80 6.44, 1024/48 6.71, per-work-item path 4.17; NL_BATCH_WG 11-15 at 1024: 7.42-7.57, 13 best.
+- With `-DHOOHASH_WG_MAX=512` fixed by the user: only VGPR cap and batch were searched (55 s), default kept.
+- Not measured: any other GPU. The search space and start points come from this card; on a GPU where a
+  different size wins, the log shows every screen, which is what the next round of tuning should look at.
+
+Open: one sweep run (`NL_BATCH_WG=10`) verified and measured, but the miner then exited with an
+unexpected code (no crash event logged); 7 reruns exited cleanly. Looks like a rare fault on the shutdown
+path, not in the kernel.
+
+## Pepepow on the work-group path (after run #36)
+
+Pepepow's matrix step is the same as Hoohash's (only the header, nonce placement and BLAKE3 stages differ), but
+`Pepepow_hash` still ran the old per-work-item step: no LDS queue, no host table, no kernel attributes. Now both
+kernels expand one macro (`HOOHASH_MATRIX_STEP`): the work-group path when the local size fits
+`HOOHASH_WG_MAX`, else the per-work-item path. `Pepepow_hash` takes `nl_batch_wg` as its last argument
+(argument 7; the host sets it only if the kernel has it, so an old kernel file still runs). `PEPEPOW_NL_BATCH`
+is gone. Pepepow's ISA is no longer independent of the Hoohash options; the CPU check proves it instead.
+
+- `--benchmark --algorithm pepepow` now works: CPU reference `pepepow_hash_cpu`, 80-byte headers, the same
+  batch, lane and single-nonce checks (5206 checks). A kernel with one wrong lane fails it.
+- gfx1032, bench `-s 20`: per-work-item path (`-DHOOHASH_WG_PATH=0`, equivalent to the old kernel) 3.91,
+  work-group path 7.18 MH/s (+84%).
+- Tuner (Pepepow cache entry, kernel name in the key): 1024 items / 56 VGPRs, NL_BATCH_WG 13, +1.3% in the
+  confirmation, 107 s. A/B, bench `-s 10 -n 3`, alternating: default 7.48 / 7.36, 56 VGPRs 7.52 / 7.59
+  (medians; one 6.64 outlier in a 56 run). So 56 VGPRs is ~1.5-2% better for Pepepow, unlike Hoohash where
+  it lost the confirmation. The compiled RDNA default stays 64; the tuner applies 56 per GPU.
+- Run #37: first Pepepow history entry, tuner off, 7.48 MH/s.
+
 ## Ideas not yet tried (most promising first)
 
 - Target: another miner reaches ~10 MH/s on this card, ~1.3x above run #34 (7.58).
@@ -92,7 +205,8 @@ Check this list before trying an idea, so dead ends are not repeated.
 - Lanes that finish their hash early idle until the work-group is done (worse at 1024 items); refilling them needs
   host nonce accounting. Simulation said ~+4% at 256.
 - Retune on other GPUs: the RDNA gate (-DHOOHASH_RDNA=1 from the host for gfx10xx-12xx) applies 1024 items,
-  64 VGPRs and NL_BATCH_WG 14, all measured only on gfx1032. GCN/CDNA keep 256, no cap, NL_BATCH_WG 16.
+  64 VGPRs and NL_BATCH_WG 13, all measured only on gfx1032. GCN/CDNA keep 256, no cap, NL_BATCH_WG 16.
+  The auto-tuner (see above) now searches these per GPU; results from other GPUs are still missing.
 - Dead ends so far: building the nibble double from bits or converting (double)nib (slower than a table
   lookup, retested in #13), NL_BATCH far from 32 in the per-lane path, NL_BATCH_WG below 12 or above 16, a
   branch-free masked word select (#10), 6 buckets by division (#11), 32-bit nl test (#12), wave-vote early exit

@@ -552,6 +552,7 @@ int initialize_mining(StratumContext *ctx, const char *username, const char *alg
             continue;
           }
           printf("Loaded OpenCL %s kernel for %s (PCI-BUS-ID: %u)\n", kernel_name, r->device_name, r->pci_bus_id);
+          opencl_autotune_hoohash(ctx, r, exe_dir); /* both kernels share the tuned matrix step */
           if (kept != i)
             ctx->opencl_resources[kept] = *r;
           kept++;
@@ -744,9 +745,9 @@ int main(int argc, char **argv)
 
   if (config->benchmark == true)
   {
-    if (strcmp(config->algorithm, "hoohash") != 0)
+    if (strcmp(config->algorithm, "hoohash") != 0 && strcmp(config->algorithm, "pepepow") != 0)
     {
-      printf("--benchmark currently supports only --algorithm hoohash.\n");
+      printf("--benchmark supports --algorithm hoohash and pepepow.\n");
       cleanup(1);
       return 1;
     }

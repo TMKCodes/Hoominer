@@ -95,9 +95,13 @@ def load_history():
     return runs
 
 
+def run_algorithm(run):
+    return run.get("algorithm") or "hoohash"  # runs before PEPEPOW support are Hoohash
+
+
 def device_key(run, dev):
-    # Results are only comparable on the same machine and device.
-    return f"{run.get('host', '')}|{dev['name']}"
+    # Results are only comparable on the same machine, device and algorithm.
+    return f"{run.get('host', '')}|{dev['name']}|{run_algorithm(run)}"
 
 
 def default_miner():
@@ -140,7 +144,7 @@ def build(kernel_path):
 
 # --------------------------------------------------------------------------- run
 
-def run_miner(miner, seconds, kernel_path, include_cpu, extra):
+def run_miner(miner, seconds, kernel_path, include_cpu, autotune, extra):
     if LAST_JSON.exists():
         LAST_JSON.unlink()
     cmd = [str(miner), "--benchmark", str(seconds), "--benchmark-json", str(LAST_JSON), "--api-disabled"]
@@ -148,6 +152,7 @@ def run_miner(miner, seconds, kernel_path, include_cpu, extra):
         cmd += ["--opencl-kernel", str(kernel_path)]
     if not include_cpu:
         cmd.append("--disable-cpu")
+    cmd += ["--gpu-autotune", autotune]
     cmd += extra
     print("Running:", " ".join(cmd), flush=True)
 
@@ -185,6 +190,8 @@ def merge_runs(results):
             "samples": rates,
             "batch": dev["batch"],
             "local": dev["local"],
+            "kernel_options": dev.get("kernel_options"),
+            "nl_batch_wg": dev.get("nl_batch_wg"),
             "error": errors[0] if errors else None,
         })
     return merged
@@ -255,7 +262,8 @@ def print_history(history, limit, host_only):
                 rate = fmt_rate(dev["hashrate"])
                 if dev["hashrate"] >= best.get(device_key(run, dev), float("inf")):
                     rate += " *"
-            name = dev["name"] if len(dev["name"]) <= 34 else dev["name"][:31] + "..."
+            name = dev["name"] + ("" if run_algorithm(run) == "hoohash" else f" [{run_algorithm(run)}]")
+            name = name if len(name) <= 34 else name[:31] + "..."
             print(f"{run['id']:>4}  {when:<16}  {commit:<14} {run['kernel']['sha']:<12}  {name:<34} {rate:>12}  {run.get('label', '')}")
     print("(* = best for that device on that machine; + after the commit = uncommitted changes)")
 
@@ -264,7 +272,7 @@ def restore_best(history, target):
     host = platform.node()
     best = None
     for run in history:
-        if run.get("host") != host or run.get("status") != "ok":
+        if run.get("host") != host or run.get("status") != "ok" or run_algorithm(run) != "hoohash":
             continue
         for dev in run["devices"]:
             if dev["backend"] != "cpu" and dev.get("verified") and (best is None or dev["hashrate"] > best[1]["hashrate"]):
@@ -294,6 +302,8 @@ def main():
     ap.add_argument("--miner", type=Path, help="miner binary (default: the build output)")
     ap.add_argument("--cpu", action="store_true", help="also benchmark the CPU (off by default)")
     ap.add_argument("--no-save", action="store_true", help="do not record this run")
+    ap.add_argument("--autotune", choices=("off", "auto", "force"), default="off",
+                    help="the miner's --gpu-autotune (default off: measure the kernel's own settings)")
     ap.add_argument("--history", nargs="?", const=30, type=int, metavar="N", help="show the last N runs (default 30) and exit")
     ap.add_argument("--all-hosts", action="store_true", help="with --history: include runs from other machines")
     ap.add_argument("--best", action="store_true", help="copy the fastest verified kernel on this machine back over --kernel and exit")
@@ -324,7 +334,7 @@ def main():
     for i in range(max(1, args.runs)):
         if args.runs > 1:
             print(f"\n--- run {i + 1}/{args.runs} ---")
-        res, code = run_miner(miner, args.seconds, None if args.embedded else kernel_path, args.cpu, extra)
+        res, code = run_miner(miner, args.seconds, None if args.embedded else kernel_path, args.cpu, args.autotune, extra)
         if res is None:
             return 1
         results.append(res)
@@ -343,6 +353,7 @@ def main():
         "id": (history[-1]["id"] + 1) if history else 1,
         "time": dt.datetime.now().isoformat(timespec="seconds"),
         "label": args.label,
+        "algorithm": results[0].get("algorithm") or "hoohash",
         "status": "fail" if failed else "ok",
         "host": platform.node(),
         "git": git_info(),
@@ -354,7 +365,7 @@ def main():
         "seconds": args.seconds,
         "runs": len(results),
         "miner_args": extra,
-        "settings": {k: results[0].get(k) for k in ("opencl_build_options", "opencl_optimization_level", "gpu_batch_ms")},
+        "settings": {k: results[0].get(k) for k in ("opencl_build_options", "opencl_optimization_level", "gpu_batch_ms", "gpu_autotune")},
         "devices": devices,
     }
 

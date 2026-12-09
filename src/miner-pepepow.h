@@ -37,6 +37,15 @@ int submit_pepepow_solution(const char *worker, const char *job_id,
                             MiningState *ms, StratumContext *ctx,
                             int reporting_index);
 
+/* CPU reference: the PEPEPOW hash of `header` (nonce field ignored) with
+ * `nonce` written at offset 76, in the byte order compare_target() expects
+ * (the same bytes the OpenCL kernel reports). */
+void pepepow_hash_cpu(double mat[64][64], const uint8_t header[PEPEPOW_HEADER_SIZE], uint32_t nonce,
+                      uint8_t output[DOMAIN_HASH_SIZE]);
+
+/* The job matrix: generateHoohashMatrix(BLAKE3(header with the nonce zeroed)). */
+void pepepow_matrix_from_header(const uint8_t header[PEPEPOW_HEADER_SIZE], double mat[64][64]);
+
 /*
  * CPU mining thread for PEPEPOW.
  * arg must be a heap-allocated MiningThread *.

@@ -912,18 +912,35 @@ typedef struct
   uint64_t local;      /* OpenCL work-group size / CUDA block size */
   uint64_t launches;   /* kernel launches in the measured window */
   double verify_seconds; /* time spent in the single-nonce check */
+  char kernel_options[256]; /* OpenCL: -D options from the auto-tuner ("" = defaults) */
+  unsigned nl_batch_wg;     /* OpenCL: NL_BATCH_WG argument (0 = compiled default) */
   char error[512];
 } BenchResult;
 
+/* A synthetic job: the Hoohash state, or for PEPEPOW an 80-byte header
+ * template (nonce zeroed) with its matrix in s.mat. */
+typedef struct
+{
+  State s;
+  uint8_t header[PEPEPOW_HEADER_SIZE];
+} BenchJob;
+
 /* Deterministic synthetic jobs so runs are comparable between machines and
  * builds. The hashrate is measured on job 0; the others widen the check. */
-static void benchmark_make_job(State *state, int job)
+static void benchmark_make_job(BenchJob *j, int job, int pepepow)
 {
-  memset(state, 0, sizeof(*state));
+  memset(j, 0, sizeof(*j));
+  if (pepepow)
+  {
+    for (int i = 0; i < PEPEPOW_NONCE_OFFSET; i++)
+      j->header[i] = (uint8_t)(i * 37 + 11 + job * 101);
+    pepepow_matrix_from_header(j->header, j->s.mat);
+    return;
+  }
   for (int i = 0; i < DOMAIN_HASH_SIZE; i++)
-    state->PrevHeader[i] = (uint8_t)(i * 37 + 11 + job * 101);
-  state->Timestamp = 1700000000000LL + job * 1000LL;
-  generateHoohashMatrix(state->PrevHeader, state->mat);
+    j->s.PrevHeader[i] = (uint8_t)(i * 37 + 11 + job * 101);
+  j->s.Timestamp = 1700000000000LL + job * 1000LL;
+  generateHoohashMatrix(j->s.PrevHeader, j->s.mat);
 }
 
 static const uint64_t bench_verify_starts[BENCH_VERIFY_STARTS] = {
@@ -935,17 +952,45 @@ typedef struct
   cl_ulong cl_local;
   CudaResources *cuda;
   int verify_count; /* nonces to check one by one (--benchmark-verify) */
+  int pepepow;      /* Pepepow_hash kernel (32-bit nonces) instead of Hoohash_hash */
 } BenchDevice;
+
+/* PEPEPOW nonces are 32 bits: test ranges are moved below 2^28, so a launch
+ * never wraps and nonce 0 ("nothing found") is never in one. */
+static uint64_t bench_start(const BenchDevice *d, uint64_t x)
+{
+  return d->pepepow ? ((x & 0x0FFFFFFFULL) | 0x1000ULL) : x;
+}
+
+/* CPU reference hash of `nonce`, in the byte order the kernels report. */
+static void bench_cpu_hash(const BenchDevice *d, BenchJob *j, uint64_t nonce, uint8_t out[DOMAIN_HASH_SIZE])
+{
+  if (d->pepepow)
+  {
+    pepepow_hash_cpu(j->s.mat, j->header, (uint32_t)nonce, out);
+    return;
+  }
+  j->s.Nonce = nonce;
+  CalculateProofOfWorkValue(&j->s, out);
+}
+
+static cl_int bench_run_opencl(BenchDevice *d, BenchJob *j, uint64_t global, uint64_t local, uint8_t *target,
+                               uint64_t start, OpenCLResult *r)
+{
+  if (d->pepepow)
+    return run_opencl_pepepow_kernel(d->cl, global, local, j->header, target, j->s.mat, start, r);
+  return run_opencl_hoohash_kernel(d->cl, global, local, j->s.PrevHeader, target, j->s.mat, j->s.Timestamp, start, r);
+}
 
 /* One launch of about `want` work items from `start`. *items receives the
  * number actually launched. Returns 0 on success, the backend error otherwise. */
-static int bench_launch(BenchDevice *d, State *s, uint8_t *target, uint64_t start, uint64_t want,
+static int bench_launch(BenchDevice *d, BenchJob *j, uint8_t *target, uint64_t start, uint64_t want,
                         uint64_t *items, uint64_t *nonce, uint8_t *hash)
 {
   if (d->cuda)
   {
     CudaResult r = {0};
-    int err = run_cuda_hoohash_kernel(d->cuda, s->PrevHeader, target, s->mat, (long long)s->Timestamp, start, &r);
+    int err = run_cuda_hoohash_kernel(d->cuda, j->s.PrevHeader, target, j->s.mat, (long long)j->s.Timestamp, start, &r);
     uint64_t block = d->cuda->optimal_block_size > 0 ? d->cuda->optimal_block_size : 1;
     *items = (uint64_t)d->cuda->optimal_grid_size * block;
     *nonce = r.nonce;
@@ -957,8 +1002,7 @@ static int bench_launch(BenchDevice *d, State *s, uint8_t *target, uint64_t star
     uint64_t groups = (want + d->cl_local - 1) / d->cl_local;
     *items = (groups > 0 ? groups : 1) * d->cl_local;
     OpenCLResult r = {0};
-    cl_int err = run_opencl_hoohash_kernel(d->cl, *items, d->cl_local, s->PrevHeader, target, s->mat,
-                                           s->Timestamp, start, &r);
+    cl_int err = bench_run_opencl(d, j, *items, d->cl_local, target, start, &r);
     if (err == CL_INVALID_WORK_GROUP_SIZE && d->cl_local > 1)
     {
       d->cl_local /= 2;
@@ -972,7 +1016,7 @@ static int bench_launch(BenchDevice *d, State *s, uint8_t *target, uint64_t star
 
 /* Checks one reported result against the CPU reference: it must exist, lie in
  * the launched nonce range, match the CPU hash and meet the target. */
-static int bench_check(const char *what, State *state, uint8_t *target, uint64_t start, uint64_t items,
+static int bench_check(BenchDevice *d, const char *what, BenchJob *job, uint8_t *target, uint64_t start, uint64_t items,
                        uint64_t nonce, const uint8_t *gpu_hash, BenchResult *res)
 {
   uint8_t cpu_hash[DOMAIN_HASH_SIZE];
@@ -987,8 +1031,7 @@ static int bench_check(const char *what, State *state, uint8_t *target, uint64_t
              what, nonce, start, start + items);
     return 0;
   }
-  state->Nonce = nonce;
-  CalculateProofOfWorkValue(state, cpu_hash);
+  bench_cpu_hash(d, job, nonce, cpu_hash);
   if (memcmp(cpu_hash, gpu_hash, DOMAIN_HASH_SIZE) != 0)
   {
     snprintf(res->error, sizeof(res->error), "%s: hash mismatch at nonce %" PRIu64 " (GPU results would be rejected)", what, nonce);
@@ -1008,7 +1051,7 @@ static int bench_check(const char *what, State *state, uint8_t *target, uint64_t
 
 /* Launches exactly one work item, so the result is the hash of `nonce` itself
  * (with a target every hash meets). */
-static int bench_launch_one(BenchDevice *d, State *s, uint8_t *easy, uint64_t nonce, uint64_t *found, uint8_t *hash)
+static int bench_launch_one(BenchDevice *d, BenchJob *j, uint8_t *easy, uint64_t nonce, uint64_t *found, uint8_t *hash)
 {
   if (d->cuda)
   {
@@ -1016,7 +1059,7 @@ static int bench_launch_one(BenchDevice *d, State *s, uint8_t *easy, uint64_t no
     d->cuda->optimal_grid_size = 1;
     d->cuda->optimal_block_size = 1;
     CudaResult r = {0};
-    int err = run_cuda_hoohash_kernel(d->cuda, s->PrevHeader, easy, s->mat, (long long)s->Timestamp, nonce, &r);
+    int err = run_cuda_hoohash_kernel(d->cuda, j->s.PrevHeader, easy, j->s.mat, (long long)j->s.Timestamp, nonce, &r);
     d->cuda->optimal_grid_size = grid;
     d->cuda->optimal_block_size = block;
     *found = r.nonce;
@@ -1024,7 +1067,7 @@ static int bench_launch_one(BenchDevice *d, State *s, uint8_t *easy, uint64_t no
     return err;
   }
   OpenCLResult r = {0};
-  cl_int err = run_opencl_hoohash_kernel(d->cl, 1, 1, s->PrevHeader, easy, s->mat, s->Timestamp, nonce, &r);
+  cl_int err = bench_run_opencl(d, j, 1, 1, easy, nonce, &r);
   *found = r.nonce;
   memcpy(hash, r.hash, DOMAIN_HASH_SIZE);
   return err;
@@ -1055,12 +1098,12 @@ static int benchmark_verify_each(BenchDevice *d, BenchResult *res)
   const int contiguous = count / 2, scattered = count - contiguous;
   uint64_t rng = 0x5EEDB0B5ULL, first_bad = 0;
   int wrong = 0, done = 0, first_bad_job = 0;
-  State state;
+  BenchJob state;
   double start = mining_now_ms();
 
   for (int job = 0; job < BENCH_VERIFY_JOBS; job++)
   {
-    benchmark_make_job(&state, job);
+    benchmark_make_job(&state, job, d->pepepow);
     int n = scattered / BENCH_VERIFY_JOBS + (job < scattered % BENCH_VERIFY_JOBS);
     if (job == 0)
       n += contiguous;
@@ -1071,7 +1114,7 @@ static int benchmark_verify_each(BenchDevice *d, BenchResult *res)
         nonce = BENCH_CONTIGUOUS_START + (uint64_t)i;
       else
         do
-          nonce = bench_splitmix64(&rng);
+          nonce = d->pepepow ? bench_start(d, bench_splitmix64(&rng)) : bench_splitmix64(&rng);
         while (nonce == 0);
       int err = bench_launch_one(d, &state, easy, nonce, &found, gpu_hash);
       if (err != 0)
@@ -1079,8 +1122,7 @@ static int benchmark_verify_each(BenchDevice *d, BenchResult *res)
         snprintf(res->error, sizeof(res->error), "single-nonce check: kernel launch failed: %d", err);
         return 0;
       }
-      state.Nonce = nonce;
-      CalculateProofOfWorkValue(&state, cpu_hash);
+      bench_cpu_hash(d, &state, nonce, cpu_hash);
       done++;
       if (found != nonce || memcmp(cpu_hash, gpu_hash, DOMAIN_HASH_SIZE) != 0)
       {
@@ -1111,17 +1153,123 @@ static int benchmark_verify_each(BenchDevice *d, BenchResult *res)
   return 1;
 }
 
+/* Hash order of compare_target(): compares from byte 31 down. */
+static int bench_hash_cmp(const uint8_t *a, const uint8_t *b)
+{
+  for (int i = DOMAIN_HASH_SIZE - 1; i >= 0; i--)
+    if (a[i] != b[i])
+      return a[i] < b[i] ? -1 : 1;
+  return 0;
+}
+
+/*
+ * Every lane position of a full work-group computes one nonce, checked against
+ * the CPU. The single-nonce check launches 1-item work-groups and a batch
+ * launch reports only its winner, so a bug in some lanes of a large
+ * work-group (LDS layout, odd sizes, one bad lane) can pass both.
+ *
+ * The CPU hashes a range of nonces and finds one, m, whose hash is the
+ * smallest within n - 1 nonces on either side (n = work-group size). With the
+ * target set to that hash, every one-work-group launch starting at
+ * m - n + 1 .. m contains m and no smaller hash, so the GPU must report m
+ * with the CPU's hash; lane m - start computes it, so the sweep puts m on
+ * every lane position (every `stride`-th, plus the last, when stride > 1).
+ * A wrong hash in any other lane that falls below the target would be
+ * reported instead and fail the check too. OpenCL only.
+ */
+static int bench_verify_lanes(BenchDevice *d, int job, uint64_t base, uint64_t stride, BenchResult *res)
+{
+  if (d->cuda)
+    return 1;
+  const uint64_t n = d->cl_local;
+  const uint64_t span = 4 * n; /* m is far enough from both ends about half the time */
+  uint8_t(*cpu)[DOMAIN_HASH_SIZE] = malloc((size_t)span * DOMAIN_HASH_SIZE);
+  if (!cpu)
+  {
+    snprintf(res->error, sizeof(res->error), "lane check: out of memory");
+    return 0;
+  }
+  BenchJob state;
+  benchmark_make_job(&state, job, d->pepepow);
+  base = bench_start(d, base);
+  uint64_t m = 0;
+  int found = 0;
+  for (int attempt = 0; attempt < 16 && !found; attempt++)
+  {
+    uint64_t best = 0;
+    for (uint64_t i = 0; i < span; i++)
+    {
+      bench_cpu_hash(d, &state, base + i, cpu[i]);
+      if (bench_hash_cmp(cpu[i], cpu[best]) < 0)
+        best = i;
+    }
+    if (best >= n - 1 && best + n <= span && base + best != 0) /* nonce 0 means "none found" */
+    {
+      m = base + best;
+      found = 1;
+    }
+    else
+      base = base + best - span / 2; /* centre the range on the minimum and look again */
+  }
+  if (!found)
+  {
+    free(cpu);
+    snprintf(res->error, sizeof(res->error), "lane check: no isolated minimum found (CPU)");
+    return 0;
+  }
+  const uint8_t *want = cpu[m - base];
+  uint8_t target[DOMAIN_HASH_SIZE], hash[DOMAIN_HASH_SIZE];
+  for (int i = 0; i < DOMAIN_HASH_SIZE; i++)
+    target[i] = want[DOMAIN_HASH_SIZE - 1 - i]; /* compare_target reads the target forwards */
+
+  int ok = 1;
+  if (stride < 1)
+    stride = 1;
+  for (uint64_t lane = 0;; lane = lane + stride < n - 1 ? lane + stride : n - 1)
+  {
+    uint64_t start = m - lane, items = 0, nonce = 0;
+    int err = bench_launch(d, &state, target, start, n, &items, &nonce, hash);
+    if (err != 0)
+    {
+      snprintf(res->error, sizeof(res->error), "lane check (job %d, %" PRIu64 " items): kernel launch failed: %d", job, n,
+               err);
+      ok = 0;
+    }
+    else if (nonce != m || memcmp(hash, want, DOMAIN_HASH_SIZE) != 0)
+    {
+      snprintf(res->error, sizeof(res->error),
+               "lane check (job %d, %" PRIu64 "-item work-group): nonce %" PRIu64 " on lane %" PRIu64 ": %s", job, n, m,
+               lane,
+               nonce != m ? (nonce == 0 ? "not reported" : "another nonce was reported (a wrong hash below the target)")
+                          : "wrong hash");
+      if (nonce == m)
+      {
+        print_hex("    CPU", want, DOMAIN_HASH_SIZE);
+        print_hex("    GPU", hash, DOMAIN_HASH_SIZE);
+      }
+      ok = 0;
+    }
+    else
+      res->checks++;
+    if (!ok || lane == n - 1)
+      break;
+  }
+  free(cpu);
+  return ok;
+}
+
 /*
  * Verification, done before measuring so a fast but wrong kernel never gets a
  * hashrate:
  *   - every-hash-wins target on several jobs and nonce ranges: hash correctness,
  *   - 1-in-256 target: the in-kernel target comparison and nonce bookkeeping,
  *   - impossible target: no false positives,
+ *   - bench_verify_lanes(): one nonce on every lane position of a full work-group (OpenCL),
  *   - then benchmark_verify_each(): every nonce of a sample checked on its own.
  */
 static int benchmark_verify(BenchDevice *d, BenchResult *res)
 {
-  State state;
+  BenchJob state;
   uint8_t easy[DOMAIN_HASH_SIZE], sparse[DOMAIN_HASH_SIZE], none[DOMAIN_HASH_SIZE], hash[DOMAIN_HASH_SIZE];
   memset(easy, 0xFF, sizeof(easy));
   memset(none, 0x00, sizeof(none));
@@ -1135,33 +1283,35 @@ static int benchmark_verify(BenchDevice *d, BenchResult *res)
   res->checks = 0;
   for (int job = 0; job < BENCH_VERIFY_JOBS; job++)
   {
-    benchmark_make_job(&state, job);
+    benchmark_make_job(&state, job, d->pepepow);
     for (int r = 0; r < BENCH_VERIFY_STARTS; r++)
     {
+      const uint64_t start = bench_start(d, bench_verify_starts[r]);
       snprintf(what, sizeof(what), "job %d, range %d", job, r);
-      if ((err = bench_launch(d, &state, easy, bench_verify_starts[r], unit * 4, &items, &nonce, hash)) != 0)
+      if ((err = bench_launch(d, &state, easy, start, unit * 4, &items, &nonce, hash)) != 0)
         goto launch_failed;
-      if (!bench_check(what, &state, easy, bench_verify_starts[r], items, nonce, hash, res))
+      if (!bench_check(d, what, &state, easy, start, items, nonce, hash, res))
         return 0;
       res->checks++;
     }
   }
 
-  benchmark_make_job(&state, 0);
+  benchmark_make_job(&state, 0, d->pepepow);
   for (int r = 0; r < BENCH_VERIFY_STARTS; r++)
   {
+    const uint64_t start = bench_start(d, bench_verify_starts[r]);
     snprintf(what, sizeof(what), "1/256 target, range %d", r);
     /* 64 work groups of >= 64 items: ~16+ expected hits, a miss is practically impossible. */
-    if ((err = bench_launch(d, &state, sparse, bench_verify_starts[r], unit * 64 < 4096 ? 4096 : unit * 64,
+    if ((err = bench_launch(d, &state, sparse, start, unit * 64 < 4096 ? 4096 : unit * 64,
                             &items, &nonce, hash)) != 0)
       goto launch_failed;
-    if (!bench_check(what, &state, sparse, bench_verify_starts[r], items, nonce, hash, res))
+    if (!bench_check(d, what, &state, sparse, start, items, nonce, hash, res))
       return 0;
     res->checks++;
   }
 
   snprintf(what, sizeof(what), "impossible target");
-  if ((err = bench_launch(d, &state, none, bench_verify_starts[0], unit * 64, &items, &nonce, hash)) != 0)
+  if ((err = bench_launch(d, &state, none, bench_start(d, bench_verify_starts[0]), unit * 64, &items, &nonce, hash)) != 0)
     goto launch_failed;
   if (nonce != 0)
   {
@@ -1170,6 +1320,10 @@ static int benchmark_verify(BenchDevice *d, BenchResult *res)
     return 0;
   }
   res->checks++;
+  /* Every lane position on job 0, every 16th on job 1. */
+  if (!bench_verify_lanes(d, 0, bench_verify_starts[1] + 0x100000ULL, 1, res) ||
+      !bench_verify_lanes(d, 1, bench_verify_starts[2] + 0x100000ULL, 16, res))
+    return 0;
   return benchmark_verify_each(d, res);
 
 launch_failed:
@@ -1221,8 +1375,8 @@ static void benchmark_report_verify(const BenchResult *res)
  * counted, so batch auto-tuning and GPU clocks settle before timing starts. */
 static int benchmark_measure(StratumContext *ctx, BenchDevice *d, int seconds, BenchResult *res)
 {
-  State state;
-  benchmark_make_job(&state, 0);
+  BenchJob state;
+  benchmark_make_job(&state, 0, d->pepepow);
   uint8_t impossible_target[DOMAIN_HASH_SIZE], hash[DOMAIN_HASH_SIZE];
   memset(impossible_target, 0x00, sizeof(impossible_target));
   const int target_ms = ctx->config->gpu_batch_ms > 0 ? ctx->config->gpu_batch_ms : 50;
@@ -1285,8 +1439,13 @@ static int benchmark_opencl(StratumContext *ctx, OpenCLResources *resource, int 
   res->backend = "opencl";
   res->bus = (int)resource->pci_bus_id;
   snprintf(res->name, sizeof(res->name), "OpenCL %s (bus %u)", resource->device_name, resource->pci_bus_id);
+  snprintf(res->kernel_options, sizeof(res->kernel_options), "%s", resource->tune_options);
+  res->nl_batch_wg = resource->nl_batch_wg;
+  if (resource->tune_options[0] || resource->nl_batch_wg)
+    printf("  %s runs tuned settings: %s%sNL_BATCH_WG %u\n", res->name, resource->tune_options,
+           resource->tune_options[0] ? ", " : "", resource->nl_batch_wg);
   BenchDevice d = {resource, resource->max_work_group_size > 0 ? resource->max_work_group_size : 64, NULL,
-                   ctx->config->benchmark_verify};
+                   ctx->config->benchmark_verify, strcmp(ctx->config->algorithm, "pepepow") == 0};
 
   res->verified = benchmark_verify(&d, res);
   benchmark_report_verify(res);
@@ -1329,19 +1488,22 @@ typedef struct
   volatile int *stop;
   uint64_t first_nonce;
   uint64_t hashes;
+  int pepepow;
 } BenchCpuThread;
 
 static void *benchmark_cpu_worker(void *arg)
 {
   BenchCpuThread *t = (BenchCpuThread *)arg;
-  State state;
-  benchmark_make_job(&state, 0);
+  BenchDevice d;
+  memset(&d, 0, sizeof(d));
+  d.pepepow = t->pepepow;
+  BenchJob state;
+  benchmark_make_job(&state, 0, t->pepepow);
   uint8_t out[DOMAIN_HASH_SIZE];
-  state.Nonce = t->first_nonce;
+  uint64_t nonce = t->first_nonce;
   while (!*t->stop && t->ctx->running)
   {
-    CalculateProofOfWorkValue(&state, out);
-    state.Nonce++;
+    bench_cpu_hash(&d, &state, nonce++, out);
     t->hashes++;
   }
   return NULL;
@@ -1373,6 +1535,9 @@ static void benchmark_cpu(StratumContext *ctx, int threads, int seconds, BenchRe
     work[i].ctx = ctx;
     work[i].stop = &stop;
     work[i].first_nonce = (uint64_t)i << 40;
+    work[i].pepepow = strcmp(ctx->config->algorithm, "pepepow") == 0;
+    if (work[i].pepepow)
+      work[i].first_nonce = (uint64_t)i << 26; /* 32-bit nonces */
     if (pthread_create(&ids[i], NULL, benchmark_cpu_worker, &work[i]) != 0)
       break;
     started++;
@@ -1400,6 +1565,7 @@ static void benchmark_write_json(StratumContext *ctx, const char *path, int seco
 {
   struct HoominerConfig *cfg = ctx->config;
   json_object *root = json_object_new_object();
+  json_object_object_add(root, "algorithm", json_object_new_string(cfg->algorithm));
   json_object_object_add(root, "seconds_per_device", json_object_new_int(seconds));
   json_object_object_add(root, "warmup_seconds", json_object_new_double(benchmark_warmup_ms(seconds) / 1000.0));
   json_object_object_add(root, "opencl_kernel",
@@ -1408,6 +1574,10 @@ static void benchmark_write_json(StratumContext *ctx, const char *path, int seco
                          cfg->build_options ? json_object_new_string(cfg->build_options) : NULL);
   json_object_object_add(root, "opencl_optimization_level", json_object_new_int(cfg->opencl_optimization_level));
   json_object_object_add(root, "gpu_batch_ms", json_object_new_int(cfg->gpu_batch_ms));
+  json_object_object_add(root, "gpu_autotune",
+                         json_object_new_string(cfg->gpu_autotune == GPU_AUTOTUNE_OFF     ? "off"
+                                                : cfg->gpu_autotune == GPU_AUTOTUNE_FORCE ? "force"
+                                                                                          : "auto"));
   json_object_object_add(root, "failures", json_object_new_int(failures));
 
   json_object *devices = json_object_new_array();
@@ -1427,6 +1597,11 @@ static void benchmark_write_json(StratumContext *ctx, const char *path, int seco
     json_object_object_add(d, "batch", json_object_new_int64((int64_t)r->batch));
     json_object_object_add(d, "local", json_object_new_int64((int64_t)r->local));
     json_object_object_add(d, "launches", json_object_new_int64((int64_t)r->launches));
+    if (r->backend && strcmp(r->backend, "opencl") == 0)
+    {
+      json_object_object_add(d, "kernel_options", json_object_new_string(r->kernel_options));
+      json_object_object_add(d, "nl_batch_wg", json_object_new_int((int)r->nl_batch_wg));
+    }
     json_object_object_add(d, "error", r->error[0] ? json_object_new_string(r->error) : NULL);
     json_object_array_add(devices, d);
   }
@@ -1442,8 +1617,8 @@ int run_hoohash_benchmark(StratumContext *ctx, int seconds, const char *json_pat
   if (seconds < 1)
     seconds = 1;
   ctx->running = true;
-  printf("\nHoohash benchmark: %d s per device (+%.1f s warm-up on GPUs), offline synthetic job.\n",
-         seconds, benchmark_warmup_ms(seconds) / 1000.0);
+  printf("\n%s benchmark: %d s per device (+%.1f s warm-up on GPUs), offline synthetic job.\n",
+         strcmp(ctx->config->algorithm, "pepepow") == 0 ? "PEPEPOW" : "Hoohash", seconds, benchmark_warmup_ms(seconds) / 1000.0);
   printf("Each GPU is first checked against the CPU reference implementation.\n\n");
 
   int capacity = (int)ctx->opencl_device_count + (int)ctx->cuda_device_count + 1;
@@ -1481,4 +1656,711 @@ int run_hoohash_benchmark(StratumContext *ctx, int seconds, const char *json_pat
   }
   printf("\nBenchmark finished.\n");
   return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* OpenCL Hoohash auto-tuner (--gpu-autotune)                                 */
+/* ------------------------------------------------------------------------- */
+/*
+ * The kernel's best settings depend on the GPU (LDS size, register file, wave
+ * size, fp64 rate, compute units) and were measured on one card. For each new
+ * GPU model, driver and kernel, the tuner builds variants, checks each against
+ * the CPU reference, times them on the synthetic benchmark job and keeps the
+ * fastest, which then passes the full benchmark verification. The result is
+ * cached (--gpu-tune-file), so later starts only rebuild and quick-check it.
+ *
+ * Searched (each value is exact, see the list in Hoohash.cl):
+ *   1. work-group path size HOOHASH_WG_MAX (and, on AMD, the VGPR cap 64),
+ *      plus the per-work-item path (HOOHASH_WG_PATH=0);
+ *   2. on AMD, VGPR caps 0 and 80 for the two best sizes;
+ *   3. NL_BATCH_WG for the three best builds (a kernel argument: no rebuild);
+ *   4. on AMD, the VGPR cap of the best build in steps of 8.
+ * Macros defined in --opencl-build-options are never changed. The winner must
+ * beat the untuned default by TUNE_MIN_GAIN in an interleaved re-measurement,
+ * otherwise the default stays (noise must not move settings).
+ */
+
+#define TUNE_MAX_CANDS 20
+#define TUNE_MEASURE_MS 1000.0
+#define TUNE_CONFIRM_MS 1500.0
+#define TUNE_CONFIRM_ROUNDS 3
+#define TUNE_LAUNCH_MS 40.0
+#define TUNE_MIN_GAIN 0.01
+#define TUNE_QUICK_SINGLE 32
+#define TUNE_LDS_BYTES(n) (56u * (cl_ulong)(n) + 32u + 256u) /* hoohash_nl_queue + compiler margin, as the host */
+
+typedef struct
+{
+  char opts[192];   /* -D options added by the tuner ("" = host defaults) */
+  char label[48];
+  size_t wg;        /* HOOHASH_WG_MAX of this build */
+  int vgpr;         /* HOOHASH_MAX_VGPR, -1 = not set by the tuner */
+  int fallback;     /* HOOHASH_WG_PATH=0 */
+  cl_program program;
+  cl_kernel kernel;
+  size_t local, wg_limit, max_global;
+  cl_uint num_args;
+  uint64_t global;  /* launch size found while measuring */
+  unsigned batch;   /* NL_BATCH_WG argument of the best rate (0 = compiled default) */
+  double rate;      /* best H/s, 0 = not usable */
+  int failed;
+} TuneCand;
+
+/* The kernel being tuned: Pepepow_hash (set per call) or Hoohash_hash. */
+static int tune_pepepow;
+#define TUNE_KERNEL (tune_pepepow ? "Pepepow_hash" : "Hoohash_hash")
+#define TUNE_ALGO (tune_pepepow ? "PEPEPOW" : "Hoohash")
+
+static void tune_take(OpenCLResources *r, TuneCand *c)
+{
+  c->program = r->program;
+  c->kernel = r->kernel;
+  c->local = r->max_work_group_size;
+  c->wg_limit = r->wg_limit;
+  c->max_global = r->max_global_work_size;
+  c->num_args = r->kernel_num_args;
+  r->program = NULL;
+  r->kernel = NULL;
+}
+
+/* Makes c the device's kernel (c keeps ownership until the tuner ends). */
+static void tune_put(OpenCLResources *r, const TuneCand *c, unsigned batch)
+{
+  r->program = c->program;
+  r->kernel = c->kernel;
+  r->max_work_group_size = c->local;
+  r->wg_limit = c->wg_limit;
+  r->max_global_work_size = c->max_global;
+  r->kernel_num_args = c->num_args;
+  r->nl_batch_wg = batch;
+  snprintf(r->tune_options, sizeof(r->tune_options), "%s", c->opts);
+}
+
+static void tune_release(TuneCand *c)
+{
+  if (c->kernel)
+    clReleaseKernel(c->kernel);
+  if (c->program)
+    clReleaseProgram(c->program);
+  c->kernel = NULL;
+  c->program = NULL;
+}
+
+static void tune_set(TuneCand *c, size_t wg, int vgpr, int fallback)
+{
+  int len = 0;
+  memset(c, 0, sizeof(*c));
+  c->wg = wg;
+  c->vgpr = vgpr;
+  c->fallback = fallback;
+  if (fallback)
+    len += snprintf(c->opts + len, sizeof(c->opts) - len, "-DHOOHASH_WG_PATH=0");
+  else
+    len += snprintf(c->opts + len, sizeof(c->opts) - len, "-DHOOHASH_WG_MAX=%zu", wg);
+  if (vgpr >= 0)
+    snprintf(c->opts + len, sizeof(c->opts) - len, " -DHOOHASH_MAX_VGPR=%d", vgpr);
+  if (fallback)
+    snprintf(c->label, sizeof(c->label), "per-work-item path");
+  else if (vgpr >= 0)
+    snprintf(c->label, sizeof(c->label), "%zu items, %d VGPRs", wg, vgpr);
+  else
+    snprintf(c->label, sizeof(c->label), "%zu items", wg);
+}
+
+static TuneCand *tune_find(TuneCand *c, int n, size_t wg, int vgpr, int fallback)
+{
+  for (int i = 0; i < n; i++)
+    if (c[i].fallback == fallback && (fallback || c[i].wg == wg) && c[i].vgpr == vgpr)
+      return &c[i];
+  return NULL;
+}
+
+static int tune_build(StratumContext *ctx, OpenCLResources *r, TuneCand *c)
+{
+  const char *required_extensions[] = {"cl_khr_fp64"};
+  r->program = NULL; /* owned by other candidates */
+  r->kernel = NULL;
+  snprintf(r->tune_options, sizeof(r->tune_options), "%s", c->opts);
+  r->quiet_build = 1;
+  cl_int err = compile_opencl_kernel_from_xxd_header(ctx, r, hoohash_cl_source, hoohash_cl_source_len, TUNE_KERNEL,
+                                                     required_extensions, 1);
+  r->quiet_build = 0;
+  if (err != CL_SUCCESS)
+  {
+    r->program = NULL;
+    r->kernel = NULL;
+    return 0;
+  }
+  tune_take(r, c);
+  return 1;
+}
+
+/* Batch checks on two jobs, ~33 lane positions of a full work-group and a few single nonces. */
+static int tune_verify_quick(OpenCLResources *r, TuneCand *c, char *error, size_t error_size)
+{
+  tune_put(r, c, 0);
+  BenchDevice d = {r, c->local, NULL, TUNE_QUICK_SINGLE, tune_pepepow};
+  BenchResult res;
+  memset(&res, 0, sizeof(res));
+  snprintf(res.name, sizeof(res.name), "%s (%s)", r->device_name, c->label);
+  BenchJob state;
+  uint8_t easy[DOMAIN_HASH_SIZE], hash[DOMAIN_HASH_SIZE];
+  memset(easy, 0xFF, sizeof(easy));
+  uint64_t items = 0, nonce = 0;
+  int ok = 1;
+  for (int job = 0; job < 2 && ok; job++)
+  {
+    benchmark_make_job(&state, job, d.pepepow);
+    for (int k = 0; k < 2 && ok; k++)
+    {
+      uint64_t start = bench_start(&d, bench_verify_starts[job * 2 + k]);
+      int err = bench_launch(&d, &state, easy, start, d.cl_local * 4, &items, &nonce, hash);
+      if (err != 0)
+      {
+        snprintf(res.error, sizeof(res.error), "kernel launch failed: %d", err);
+        ok = 0;
+      }
+      else
+        ok = bench_check(&d, "batch check", &state, easy, start, items, nonce, hash, &res);
+    }
+  }
+  if (ok)
+    ok = bench_verify_lanes(&d, 1, bench_verify_starts[3] + 0x200000ULL, d.cl_local >= 32 ? d.cl_local / 32 : 1, &res);
+  if (ok)
+    ok = benchmark_verify_each(&d, &res);
+  c->local = d.cl_local;
+  if (!ok)
+    snprintf(error, error_size, "%s", res.error);
+  return ok;
+}
+
+/* Median per-launch H/s over about `ms`, after sizing launches to TUNE_LAUNCH_MS. */
+static double tune_measure(OpenCLResources *r, TuneCand *c, unsigned batch, double ms, uint64_t *nonce_pos)
+{
+  tune_put(r, c, batch);
+  BenchDevice d = {r, c->local, NULL, 0, tune_pepepow};
+  BenchJob state;
+  benchmark_make_job(&state, 0, d.pepepow);
+  uint8_t none[DOMAIN_HASH_SIZE], hash[DOMAIN_HASH_SIZE];
+  memset(none, 0, sizeof(none));
+  uint64_t items = 0, found = 0;
+  if (c->global == 0)
+    c->global = c->max_global > 0 ? c->max_global : c->local * 64;
+  static double rates[1024];
+  int n = 0, warmup = 4;
+  double begin = 0.0;
+  for (;;)
+  {
+    double t0 = mining_now_ms();
+    if (bench_launch(&d, &state, none, *nonce_pos, c->global, &items, &found, hash) != 0)
+      return 0.0;
+    double dt = mining_now_ms() - t0;
+    *nonce_pos += items;
+    if (warmup > 0)
+    {
+      double scale = dt > 0.0 ? TUNE_LAUNCH_MS / dt : 16.0;
+      scale = scale > 16.0 ? 16.0 : (scale < 1.0 / 16.0 ? 1.0 / 16.0 : scale);
+      uint64_t g = (uint64_t)((double)items * scale) / d.cl_local * d.cl_local;
+      if (g < d.cl_local)
+        g = d.cl_local;
+      if (g > GPU_MAX_WORK_ITEMS)
+        g = GPU_MAX_WORK_ITEMS / d.cl_local * d.cl_local;
+      c->global = g;
+      if (--warmup == 0)
+        begin = mining_now_ms();
+      continue;
+    }
+    if (dt > 0.0)
+      rates[n++] = (double)items * 1000.0 / dt;
+    if (n == (int)(sizeof(rates) / sizeof(rates[0])) || mining_now_ms() - begin >= ms)
+      break;
+  }
+  c->local = d.cl_local;
+  if (n == 0)
+    return 0.0;
+  for (int i = 1; i < n; i++) /* insertion sort: n is small */
+  {
+    double x = rates[i];
+    int j = i - 1;
+    while (j >= 0 && rates[j] > x)
+    {
+      rates[j + 1] = rates[j];
+      j--;
+    }
+    rates[j + 1] = x;
+  }
+  return n % 2 ? rates[n / 2] : (rates[n / 2 - 1] + rates[n / 2]) / 2.0;
+}
+
+/* Build (if needed), quick-check and measure one candidate. */
+static int tune_eval(StratumContext *ctx, OpenCLResources *r, TuneCand *c, unsigned batch, uint64_t *nonce_pos)
+{
+  char error[512];
+  if (!c->kernel && !tune_build(ctx, r, c))
+  {
+    printf("  %-26s build failed (skipped)\n", c->label);
+    c->failed = 1;
+    return 0;
+  }
+  if (!tune_verify_quick(r, c, error, sizeof(error)))
+  {
+    printf("  %-26s FAILED the CPU check, never used: %s\n", c->label, error);
+    tune_release(c);
+    c->failed = 1;
+    return 0;
+  }
+  c->rate = tune_measure(r, c, batch, TUNE_MEASURE_MS, nonce_pos);
+  c->batch = batch;
+  if (c->rate <= 0.0)
+  {
+    printf("  %-26s launch failed while measuring (skipped)\n", c->label);
+    tune_release(c);
+    c->failed = 1;
+    return 0;
+  }
+  if (batch)
+    printf("  %-26s %8.2f MH/s  (NL_BATCH_WG %u)\n", c->label, c->rate / 1e6, batch);
+  else
+    printf("  %-26s %8.2f MH/s\n", c->label, c->rate / 1e6);
+  fflush(stdout);
+  return 1;
+}
+
+/* Index of the best usable candidate not in `skip` (and not the per-work-item
+ * path when no_fallback), or -1. */
+static int tune_best(const TuneCand *c, int n, const int *skip, int no_fallback)
+{
+  int best = -1;
+  for (int i = 0; i < n; i++)
+  {
+    if (c[i].failed || c[i].rate <= 0.0 || (skip && skip[i]) || (no_fallback && c[i].fallback))
+      continue;
+    if (best < 0 || c[i].rate > c[best].rate)
+      best = i;
+  }
+  return best;
+}
+
+static unsigned tune_start_batch(size_t wg)
+{
+  /* Measured on RDNA2: 13 at 1024 items, 16 at 256; in between a guess the
+   * search corrects. */
+  return wg >= 1024 ? 13 : (wg >= 768 ? 14 : (wg >= 512 ? 15 : 16));
+}
+
+static uint64_t tune_fnv(uint64_t h, const void *data, size_t len)
+{
+  const unsigned char *p = (const unsigned char *)data;
+  for (size_t i = 0; i < len; i++)
+  {
+    h ^= p[i];
+    h *= 0x100000001B3ULL;
+  }
+  return h;
+}
+
+static json_object *tune_cache_read(const char *path)
+{
+  FILE *f = fopen(path, "rb");
+  if (!f)
+    return NULL;
+  fclose(f);
+  json_object *root = json_object_from_file(path);
+  if (root && !json_object_is_type(root, json_type_object))
+  {
+    json_object_put(root);
+    root = NULL;
+  }
+  if (!root)
+    fprintf(stderr, "Auto-tuner: %s is not valid JSON; it will be rewritten.\n", path);
+  return root;
+}
+
+static int tune_cache_lookup(const char *path, const char *key, char *opts, size_t opts_size, unsigned *batch,
+                             double *rate)
+{
+  json_object *root = tune_cache_read(path), *entries, *e, *v;
+  int found = 0;
+  if (root && json_object_object_get_ex(root, "entries", &entries) &&
+      json_object_object_get_ex(entries, key, &e) && json_object_object_get_ex(e, "options", &v))
+  {
+    snprintf(opts, opts_size, "%s", json_object_get_string(v));
+    *batch = json_object_object_get_ex(e, "nl_batch_wg", &v) ? (unsigned)json_object_get_int(v) : 0;
+    *rate = json_object_object_get_ex(e, "hashrate", &v) ? json_object_get_double(v) : 0.0;
+    found = 1;
+  }
+  if (root)
+    json_object_put(root);
+  return found;
+}
+
+static void tune_cache_store(const char *path, const char *key, OpenCLResources *r, const char *vendor,
+                             const char *driver, cl_uint cus, const char *opts, unsigned batch, double rate,
+                             double default_rate)
+{
+  json_object *root = tune_cache_read(path), *entries;
+  if (!root)
+    root = json_object_new_object();
+  if (!json_object_object_get_ex(root, "entries", &entries))
+  {
+    entries = json_object_new_object();
+    json_object_object_add(root, "entries", entries);
+  }
+  json_object_object_add(root, "version", json_object_new_int(1));
+  char when[32];
+  time_t now = time(NULL);
+  strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%S", localtime(&now));
+  json_object *e = json_object_new_object();
+  json_object_object_add(e, "kernel", json_object_new_string(TUNE_KERNEL));
+  json_object_object_add(e, "device", json_object_new_string(r->device_name));
+  json_object_object_add(e, "vendor", json_object_new_string(vendor));
+  json_object_object_add(e, "driver", json_object_new_string(driver));
+  json_object_object_add(e, "compute_units", json_object_new_int((int)cus));
+  json_object_object_add(e, "options", json_object_new_string(opts));
+  json_object_object_add(e, "nl_batch_wg", json_object_new_int((int)batch));
+  json_object_object_add(e, "hashrate", json_object_new_double(rate));
+  json_object_object_add(e, "default_hashrate", json_object_new_double(default_rate));
+  json_object_object_add(e, "tuned", json_object_new_string(when));
+  json_object_object_add(entries, key, e);
+  if (json_object_to_file_ext(path, root, JSON_C_TO_STRING_PRETTY) != 0)
+    fprintf(stderr, "Auto-tuner: could not write %s; the GPU will be tuned again at the next start "
+                    "(use --gpu-tune-file).\n", path);
+  json_object_put(root);
+}
+
+/* Settings already tuned in this run, so identical GPUs reuse them. */
+static char tune_done_keys[64][17];
+static int tune_done_count;
+
+void opencl_autotune_hoohash(StratumContext *ctx, OpenCLResources *r, const char *exe_dir)
+{
+  struct HoominerConfig *cfg = ctx->config;
+  if (cfg->gpu_autotune == GPU_AUTOTUNE_OFF || !r->kernel)
+    return;
+  tune_pepepow = cfg->algorithm && strcmp(cfg->algorithm, "pepepow") == 0;
+  if (r->kernel_num_args <= (tune_pepepow ? 7u : 8u))
+  {
+    printf("Auto-tuner: this kernel has no NL_BATCH_WG argument (an older .cl file?); %s keeps its settings.\n",
+           r->device_name);
+    return;
+  }
+
+  /* What the user fixed in --opencl-build-options stays as it is. */
+  const char *user = cfg->build_options ? cfg->build_options : "";
+  long v;
+  const int fix_wg = opencl_build_option_define(user, "HOOHASH_WG_MAX", &v) ||
+                     opencl_build_option_define(user, "HOOHASH_WG_LIMIT", &v);
+  const int fix_vgpr = opencl_build_option_define(user, "HOOHASH_MAX_VGPR", &v);
+  const int fix_path = opencl_build_option_define(user, "HOOHASH_WG_PATH", &v);
+  const int fix_batch = opencl_build_option_define(user, "NL_BATCH_WG", &v);
+
+  char vendor[128] = {0}, driver[128] = {0};
+  cl_uint cus = 0;
+  cl_ulong lds = 0;
+  size_t dev_max_wg = 0;
+  clGetDeviceInfo(r->device, CL_DEVICE_VENDOR, sizeof(vendor) - 1, vendor, NULL);
+  clGetDeviceInfo(r->device, CL_DRIVER_VERSION, sizeof(driver) - 1, driver, NULL);
+  clGetDeviceInfo(r->device, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(cus), &cus, NULL);
+  clGetDeviceInfo(r->device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(lds), &lds, NULL);
+  clGetDeviceInfo(r->device, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(dev_max_wg), &dev_max_wg, NULL);
+  /* AMD's compiler gets the kernel attributes (VGPR cap, work-group size
+   * above the device's reported maximum). */
+  const int amd = strstr(vendor, "Advanced Micro Devices") != NULL || strstr(vendor, "AMD") != NULL;
+  int rdna;
+  if (opencl_build_option_define(user, "HOOHASH_RDNA", &v))
+    rdna = v != 0;
+  else
+    rdna = strncmp(r->device_name, "gfx1", 4) == 0 && strlen(r->device_name) >= 7;
+  if (fix_wg && fix_path && fix_batch && (fix_vgpr || !amd))
+    return; /* nothing left to tune */
+
+  /* Cache key: anything that can change the best settings or their validity. */
+  char key[17];
+  {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    h = tune_fnv(h, vendor, strlen(vendor) + 1);
+    h = tune_fnv(h, r->device_name, strlen(r->device_name) + 1);
+    h = tune_fnv(h, driver, strlen(driver) + 1);
+    h = tune_fnv(h, &cus, sizeof(cus));
+    h = tune_fnv(h, hoohash_cl_source, hoohash_cl_source_len);
+    h = tune_fnv(h, user, strlen(user) + 1);
+    h = tune_fnv(h, TUNE_KERNEL, strlen(TUNE_KERNEL) + 1);
+    h = tune_fnv(h, &cfg->opencl_optimization_level, sizeof(cfg->opencl_optimization_level));
+    snprintf(key, sizeof(key), "%016" PRIx64, h);
+  }
+  char path[1100];
+  if (cfg->gpu_tune_file)
+    snprintf(path, sizeof(path), "%s", cfg->gpu_tune_file);
+  else
+    snprintf(path, sizeof(path), "%s/hoominer-tune.json", exe_dir ? exe_dir : ".");
+  int done_this_run = 0;
+  for (int i = 0; i < tune_done_count; i++)
+    done_this_run |= strcmp(tune_done_keys[i], key) == 0;
+
+  TuneCand c[TUNE_MAX_CANDS];
+  int nc = 0;
+  TuneCand *def = &c[nc++];
+  memset(def, 0, sizeof(*def));
+  def->wg = r->wg_limit;
+  def->vgpr = (amd && !fix_vgpr) ? (rdna ? 64 : 0) : -1;
+  snprintf(def->label, sizeof(def->label), "default");
+  tune_take(r, def);
+  uint64_t nonce_pos = 0x100000000ULL;
+  char error[512];
+
+  /* Cached result. */
+  if (cfg->gpu_autotune == GPU_AUTOTUNE_AUTO || done_this_run)
+  {
+    TuneCand *cached = &c[nc];
+    unsigned batch = 0;
+    double rate = 0.0;
+    memset(cached, 0, sizeof(*cached));
+    if (tune_cache_lookup(path, key, cached->opts, sizeof(cached->opts), &batch, &rate))
+    {
+      snprintf(cached->label, sizeof(cached->label), "tuned");
+      if (fix_batch)
+        batch = 0;
+      int ok;
+      if (cached->opts[0] == '\0')
+      {
+        tune_put(r, def, batch); /* default build, maybe another NL_BATCH_WG */
+        ok = 1;
+      }
+      else
+      {
+        nc++;
+        ok = tune_build(ctx, r, cached) && tune_verify_quick(r, cached, error, sizeof(error));
+        if (ok)
+        {
+          tune_put(r, cached, batch);
+          tune_release(def);
+        }
+        else
+        {
+          if (cached->kernel)
+            fprintf(stderr, "Auto-tuner: the saved settings for %s FAILED the CPU check (%s); using the defaults. "
+                            "Run with --gpu-autotune force to tune again.\n", r->device_name, error);
+          else
+            fprintf(stderr, "Auto-tuner: the saved settings for %s did not build; using the defaults.\n", r->device_name);
+          tune_release(cached);
+          tune_put(r, def, 0);
+          r->tune_options[0] = '\0';
+          return;
+        }
+      }
+      char batch_text[16];
+      snprintf(batch_text, sizeof(batch_text), batch ? "%u" : "default", batch);
+      printf("%s kernel for %s: tuned settings from %s: %s, NL_BATCH_WG %s (%.2f MH/s when tuned)\n",
+             TUNE_ALGO, r->device_name, path, r->tune_options[0] ? r->tune_options : "default build", batch_text, rate / 1e6);
+      return;
+    }
+  }
+
+  printf("\nAuto-tuning the %s kernel for %s (%s, %u compute units, %llu KB LDS).\n"
+         "Once per GPU model, driver and kernel; each build is checked against the CPU first. This takes 1-3 minutes.\n",
+         TUNE_ALGO, r->device_name, amd ? (rdna ? "AMD RDNA" : "AMD") : vendor, cus, (unsigned long long)(lds / 1024));
+  fflush(stdout);
+  const double t_start = mining_now_ms();
+  const unsigned def_batch = fix_batch ? 0 : ((amd && rdna) ? 13 : 16); /* the kernel's NL_BATCH_WG */
+
+  /* 1. Work-group sizes (and the per-work-item path). */
+  tune_eval(ctx, r, def, def_batch, &nonce_pos);
+  if (!fix_wg)
+  {
+    static const size_t sizes[] = {128, 256, 512, 768, 1024};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && nc < TUNE_MAX_CANDS; i++)
+    {
+      size_t wg = sizes[i];
+      if ((amd && wg < 256) || (lds > 0 && TUNE_LDS_BYTES(wg) > lds) || (!amd && wg > dev_max_wg))
+        continue;
+      int vgpr = (amd && !fix_vgpr) ? 64 : -1;
+      if (tune_find(c, nc, wg, vgpr, 0))
+        continue;
+      tune_set(&c[nc], wg, vgpr, 0);
+      tune_eval(ctx, r, &c[nc], fix_batch ? 0 : tune_start_batch(wg), &nonce_pos);
+      nc++;
+    }
+  }
+  if (!fix_path && nc < TUNE_MAX_CANDS)
+  {
+    tune_set(&c[nc], 0, -1, 1);
+    tune_eval(ctx, r, &c[nc], 0, &nonce_pos);
+    nc++;
+  }
+
+  /* 2. AMD: other VGPR caps for the two best work-group sizes. */
+  if (amd && !fix_vgpr)
+  {
+    int skip[TUNE_MAX_CANDS] = {0};
+    for (int round = 0; round < 2; round++)
+    {
+      int b = tune_best(c, nc, skip, 1);
+      if (b < 0)
+        break;
+      size_t wg = c[b].wg;
+      for (int i = 0; i < nc; i++)
+        skip[i] |= c[i].wg == wg;
+      static const int caps[] = {0, 80};
+      for (int k = 0; k < 2 && nc < TUNE_MAX_CANDS; k++)
+      {
+        if (tune_find(c, nc, wg, caps[k], 0) || (fix_wg && wg != def->wg))
+          continue;
+        tune_set(&c[nc], wg, caps[k], 0);
+        if (fix_wg) /* only the VGPR cap may change */
+          snprintf(c[nc].opts, sizeof(c[nc].opts), "-DHOOHASH_MAX_VGPR=%d", caps[k]);
+        tune_eval(ctx, r, &c[nc], c[b].batch, &nonce_pos);
+        skip[nc] = 1;
+        nc++;
+      }
+    }
+  }
+
+  /* 3. NL_BATCH_WG for the three best builds: a runtime argument, no rebuild. */
+  if (!fix_batch)
+  {
+    int skip[TUNE_MAX_CANDS] = {0};
+    for (int round = 0; round < 3; round++)
+    {
+      int b = tune_best(c, nc, skip, 1);
+      if (b < 0)
+        break;
+      skip[b] = 1;
+      TuneCand *t = &c[b];
+      unsigned char tried[65] = {0};
+      if (t->batch <= 64)
+        tried[t->batch] = 1;
+      for (int step = 2; step >= 1; step--)
+      {
+        int moved = 1;
+        while (moved)
+        {
+          moved = 0;
+          for (int dir = -1; dir <= 1 && !moved; dir += 2)
+          {
+            int nb = (int)t->batch + dir * step;
+            if (nb < 4 || nb > 64 || tried[nb])
+              continue;
+            tried[nb] = 1;
+            double rate = tune_measure(r, t, (unsigned)nb, TUNE_MEASURE_MS, &nonce_pos);
+            printf("  %-26s %8.2f MH/s  (NL_BATCH_WG %d)\n", t->label, rate / 1e6, nb);
+            if (rate > t->rate)
+            {
+              t->rate = rate;
+              t->batch = (unsigned)nb;
+              moved = 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* 4. AMD: VGPR cap of the best build in steps of 8. */
+  if (amd && !fix_vgpr)
+  {
+    int b = tune_best(c, nc, NULL, 1);
+    if (b >= 0 && c[b].vgpr > 0)
+    {
+      for (int dir = -8; dir <= 8; dir += 16)
+      {
+        for (int cap = c[b].vgpr + dir; cap >= 40 && cap <= 128 && nc < TUNE_MAX_CANDS; cap += dir)
+        {
+          if (tune_find(c, nc, c[b].wg, cap, 0))
+            break;
+          tune_set(&c[nc], c[b].wg, cap, 0);
+          if (fix_wg)
+            snprintf(c[nc].opts, sizeof(c[nc].opts), "-DHOOHASH_MAX_VGPR=%d", cap);
+          int ok = tune_eval(ctx, r, &c[nc], c[b].batch, &nonce_pos);
+          nc++;
+          if (!ok || c[nc - 1].rate <= c[b].rate)
+            break;
+          b = nc - 1;
+        }
+      }
+    }
+  }
+
+  /* 5. Winner vs the untuned default, interleaved. */
+  int w = tune_best(c, nc, NULL, 0);
+  TuneCand *win = w >= 0 ? &c[w] : def;
+  unsigned win_batch = w >= 0 ? win->batch : 0;
+  if (win == def && win_batch == def_batch)
+    win_batch = 0; /* same as the compiled default */
+  double gain = 0.0, rate_win = 0.0, rate_def = 0.0;
+  if (def->kernel && (win != def || win_batch != 0))
+  {
+    double rw[TUNE_CONFIRM_ROUNDS], rd[TUNE_CONFIRM_ROUNDS];
+    for (int i = 0; i < TUNE_CONFIRM_ROUNDS; i++)
+    {
+      rw[i] = tune_measure(r, win, win_batch, TUNE_CONFIRM_MS, &nonce_pos);
+      rd[i] = tune_measure(r, def, 0, TUNE_CONFIRM_MS, &nonce_pos);
+    }
+    for (int i = 0; i < TUNE_CONFIRM_ROUNDS; i++) /* medians of 3 */
+      for (int j = i + 1; j < TUNE_CONFIRM_ROUNDS; j++)
+      {
+        if (rw[j] < rw[i]) { double x = rw[i]; rw[i] = rw[j]; rw[j] = x; }
+        if (rd[j] < rd[i]) { double x = rd[i]; rd[i] = rd[j]; rd[j] = x; }
+      }
+    rate_win = rw[TUNE_CONFIRM_ROUNDS / 2];
+    rate_def = rd[TUNE_CONFIRM_ROUNDS / 2];
+    gain = rate_def > 0.0 ? rate_win / rate_def - 1.0 : 1.0;
+    if (rate_def > 0.0 && gain < TUNE_MIN_GAIN)
+    {
+      printf("  best: %s, NL_BATCH_WG %u: %.2f MH/s vs default %.2f MH/s (%+.1f%%, below %.0f%%): keeping the default\n",
+             win->label, win_batch, rate_win / 1e6, rate_def / 1e6, gain * 100.0, TUNE_MIN_GAIN * 100.0);
+      win = def;
+      win_batch = 0;
+      rate_win = rate_def;
+    }
+  }
+  else if (def->kernel)
+    rate_win = rate_def = tune_measure(r, def, 0, TUNE_CONFIRM_MS, &nonce_pos);
+
+  /* 6. Full verification of the winner (as --benchmark does). */
+  tune_put(r, win, win_batch);
+  BenchDevice d = {r, r->max_work_group_size, NULL, cfg->benchmark_verify > 0 ? cfg->benchmark_verify : 4096,
+                   tune_pepepow};
+  BenchResult res;
+  memset(&res, 0, sizeof(res));
+  snprintf(res.name, sizeof(res.name), "%s (tuned)", r->device_name);
+  int verified = win->kernel ? benchmark_verify(&d, &res) : 0;
+  if (!win->kernel)
+    snprintf(res.error, sizeof(res.error), "no build passed the quick check");
+  r->max_work_group_size = d.cl_local;
+  win->local = d.cl_local;
+  if (!verified)
+  {
+    fprintf(stderr, "Auto-tuner: %s FAILED the full CPU check with %s (%s); using the defaults.\n", r->device_name,
+            win->label, res.error);
+    win = def;
+    win_batch = 0;
+    tune_put(r, def, 0);
+  }
+  for (int i = 0; i < nc; i++)
+    if (&c[i] != win)
+      tune_release(&c[i]);
+  if (!r->kernel)
+  {
+    /* Only if the default build itself was lost (it failed its quick check):
+     * rebuild it so the device behaves as without the tuner. */
+    fprintf(stderr, "Auto-tuner: no usable build for %s; rebuilding the defaults.\n", r->device_name);
+    TuneCand fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    if (tune_build(ctx, r, &fresh))
+      tune_put(r, &fresh, 0);
+    return;
+  }
+
+  char batch_text[16];
+  snprintf(batch_text, sizeof(batch_text), r->nl_batch_wg ? "%u" : "default", r->nl_batch_wg);
+  printf("Tuned %s in %.0f s: %s, NL_BATCH_WG %s: %.2f MH/s (default %.2f MH/s, %+.1f%%)\n", r->device_name,
+         (mining_now_ms() - t_start) / 1000.0, win == def ? "default build" : win->opts, batch_text, rate_win / 1e6,
+         rate_def / 1e6, rate_def > 0.0 ? (rate_win / rate_def - 1.0) * 100.0 : 0.0);
+  if (verified)
+  {
+    tune_cache_store(path, key, r, vendor, driver, cus, r->tune_options, r->nl_batch_wg, rate_win, rate_def);
+    if (!done_this_run && tune_done_count < (int)(sizeof(tune_done_keys) / sizeof(tune_done_keys[0])))
+      snprintf(tune_done_keys[tune_done_count++], sizeof(tune_done_keys[0]), "%s", key);
+  }
+  fflush(stdout);
 }

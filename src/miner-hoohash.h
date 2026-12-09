@@ -178,9 +178,17 @@ uint64_t mining_autotune_batch(uint64_t current, uint64_t granularity, uint64_t 
                                double elapsed_ms, int target_ms);
 void process_stratum_message(json_object *message, StratumContext *ctx, MiningState *ms);
 
-/* Offline Hoohash benchmark: verifies every GPU against the CPU reference and
+/* Offline benchmark (--algorithm hoohash or pepepow): verifies every GPU against the CPU reference and
  * measures hashrate per device. When json_path is set, the results are also
  * written there as JSON (see tools/bench.py). Returns 0 when all devices verified. */
 int run_hoohash_benchmark(StratumContext *ctx, int seconds, const char *json_path);
+
+/* OpenCL auto-tuner (--gpu-autotune) for Hoohash_hash or Pepepow_hash (per
+ * --algorithm; both share the matrix step). Call after the device's
+ * kernel is built with the default settings. Picks the fastest
+ * verified kernel settings for the device (or reuses the cached result) and
+ * leaves the device built with them. The device keeps the default build if
+ * tuning is off, not possible or fails. */
+void opencl_autotune_hoohash(StratumContext *ctx, OpenCLResources *resource, const char *exe_dir);
 
 #endif

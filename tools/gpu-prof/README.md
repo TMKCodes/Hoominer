@@ -13,7 +13,7 @@ python -m venv .venv-prof
 
 | Script | What it does |
 |---|---|
-| `ktime.py kernel.cl ["-DNL_BATCH_WG=16"] [--local N]` | Times `Hoohash_hash` for 5 s on a synthetic job and prints MH/s. Use it for quick A/B and `-D` sweeps, including deliberately wrong variants (e.g. a branch made unreachable) to see what a part of the kernel costs. It reads ~3% above the miner's number. |
+| `ktime.py kernel.cl ["-DHOOHASH_RDNA=1"] [--local N] [--nlb N]` | Times `Hoohash_hash` for 5 s on a synthetic job and prints MH/s. `--nlb` sets the `NL_BATCH_WG` kernel argument (0 = the compiled value); pass `--local 1024` to match the miner on RDNA. Use it for quick A/B and `-D` sweeps, including deliberately wrong variants (e.g. a branch made unreachable) to see what a part of the kernel costs. It reads ~3% above the miner's number. |
 | `kinfo.py kernel.cl [build options] [--save-bin]` | VGPR/SGPR count, scratch (private) bytes and LDS per kernel, from the compiled code object. |
 | `isa.py kernel.cl outdir` | Full gfx ISA via the AMD driver's `-save-temps`, e.g. to see the linear loop's instructions and `s_waitcnt`s. |
 | `sincos_eq.py` | Checks on the GPU that `sin`/`cos` equal `sincos` bit for bit (used for experiment 5). Pattern for proving any "same function, different call" rewrite exact. |

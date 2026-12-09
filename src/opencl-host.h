@@ -50,6 +50,12 @@ struct OpenCLResources
   cl_mem result_buf;
   cl_mem nonces_buf;
   size_t max_work_group_size;
+  size_t wg_limit; /* Hoohash: largest work-group the kernel's work-group path was built for (0 = no limit) */
+  /* Hoohash auto-tuner results, kept across opencl_reinit_device(): */
+  char tune_options[256]; /* -D options added to the build (before the host defaults, so they win) */
+  cl_uint nl_batch_wg;    /* kernel argument 8; 0 = the kernel's compiled NL_BATCH_WG */
+  cl_uint kernel_num_args; /* kernels from older .cl files have no argument 8 */
+  int quiet_build;        /* suppress per-build messages (auto-tuner) */
   size_t preferred_multiple;
   size_t max_global_work_size;
   cl_ulong4 random_state;
@@ -78,6 +84,9 @@ struct OpenCLResources
 #define OPENCL_RESULT_WIRE_SIZE (sizeof(cl_ulong) + 32)
 
 OpenCLResources *initalize_all_opencl_gpus(StratumContext *ctx, cl_uint *device_count);
+/* Finds -D<name>[=<value>] in OpenCL build options; returns 1 and the value
+ * (1 when none is given) if defined, else 0. */
+int opencl_build_option_define(const char *opts, const char *name, long *value);
 cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResources *resource, const unsigned char *kernel, unsigned int kernel_length, const char *kernel_name, const char **required_extensions, size_t num_required_extensions);
 cl_int load_opencl_kernel_binary(StratumContext *ctx, OpenCLResources *resource, const char *binary_filename, const char *kernel_name);
 cl_int opencl_reinit_device(StratumContext *ctx, OpenCLResources *resource, const unsigned char *kernel, unsigned int kernel_length, const char *kernel_name, const char **required_extensions, size_t num_required_extensions);

@@ -205,6 +205,27 @@ static void hoohashv110_compute(double mat[64][64],
     output[i] = outhash[DOMAIN_HASH_SIZE - 1 - i];
 }
 
+void pepepow_hash_cpu(double mat[64][64], const uint8_t header[PEPEPOW_HEADER_SIZE], uint32_t nonce,
+                      uint8_t output[DOMAIN_HASH_SIZE])
+{
+  uint8_t hdr[PEPEPOW_HEADER_SIZE];
+  memcpy(hdr, header, PEPEPOW_HEADER_SIZE);
+  be32enc(hdr + PEPEPOW_NONCE_OFFSET, nonce);
+  hoohashv110_compute(mat, hdr, output);
+}
+
+void pepepow_matrix_from_header(const uint8_t header[PEPEPOW_HEADER_SIZE], double mat[64][64])
+{
+  uint8_t hdr[PEPEPOW_HEADER_SIZE], seed[DOMAIN_HASH_SIZE];
+  memcpy(hdr, header, PEPEPOW_HEADER_SIZE);
+  memset(hdr + PEPEPOW_NONCE_OFFSET, 0, 4);
+  blake3_hasher hasher;
+  blake3_hasher_init(&hasher);
+  blake3_hasher_update(&hasher, hdr, PEPEPOW_HEADER_SIZE);
+  blake3_hasher_finalize(&hasher, seed, DOMAIN_HASH_SIZE);
+  generateHoohashMatrix(seed, mat);
+}
+
 /* ---------------------------------------------------------------------------
  * submit_pepepow_solution
  *

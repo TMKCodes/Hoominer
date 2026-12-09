@@ -188,9 +188,9 @@ cl_int calculate_work_sizes(StratumContext *ctx, OpenCLResources *resource)
     return err;
   }
   // The kernel's own limit wins over the device default: the Hoohash kernel
-  // declares larger work-groups on AMD (amdgpu_flat_work_group_size, 768
-  // work items, above the device's default 256), and a kernel that cannot run
-  // at the device maximum reports less here.
+  // declares its work-group size on AMD (amdgpu_flat_work_group_size, 1024
+  // work items on RDNA, above the device's default 256), and a kernel that
+  // cannot run at the device maximum reports less here.
   size_t kernel_work_group_size = 0;
   if (clGetKernelWorkGroupInfo(resource->kernel, resource->device, CL_KERNEL_WORK_GROUP_SIZE,
                                sizeof(size_t), &kernel_work_group_size, NULL) == CL_SUCCESS &&
@@ -198,6 +198,11 @@ cl_int calculate_work_sizes(StratumContext *ctx, OpenCLResources *resource)
   {
     resource->max_work_group_size = kernel_work_group_size;
   }
+  // Without the AMD attribute nothing tells the driver the Hoohash kernel's
+  // limit, so it may report 1024 here: larger work-groups than the LDS queue
+  // holds would all take the slow per-work-item path.
+  if (resource->wg_limit > 0 && resource->max_work_group_size > resource->wg_limit)
+    resource->max_work_group_size = resource->wg_limit;
   err = clGetKernelWorkGroupInfo(resource->kernel, resource->device, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE,
                                  sizeof(size_t), &resource->preferred_multiple, NULL);
   if (err != CL_SUCCESS)
@@ -217,8 +222,11 @@ cl_int calculate_work_sizes(StratumContext *ctx, OpenCLResources *resource)
 
   resource->max_global_work_size = compute_units * resource->max_work_group_size * ctx->config->gpu_work_multiplier;
 
-  printf("Max local work size: %zd\n", resource->max_work_group_size);
-  printf("Max global work size: %zd\n", resource->max_global_work_size);
+  if (!resource->quiet_build)
+  {
+    printf("Max local work size: %zd\n", resource->max_work_group_size);
+    printf("Max global work size: %zd\n", resource->max_global_work_size);
+  }
   return CL_SUCCESS;
 }
 
@@ -676,6 +684,99 @@ cleanup_candidates:
   return NULL;
 }
 
+/*
+ * Finds -D<name> or -D<name>=<value> in OpenCL build options. Returns 1 and
+ * the value (1 when none is given; the last definition wins, as in the
+ * compiler), 0 when the macro is not defined there.
+ */
+int opencl_build_option_define(const char *opts, const char *name, long *value)
+{
+  int found = 0;
+  size_t n = strlen(name);
+  for (const char *p = opts ? strstr(opts, "-D") : NULL; p; p = strstr(p + 2, "-D"))
+  {
+    const char *q = p + 2;
+    while (*q == ' ')
+      q++;
+    if (strncmp(q, name, n) != 0)
+      continue;
+    q += n;
+    if (*q == '=')
+      *value = strtol(q + 1, NULL, 0);
+    else if (*q == '\0' || *q == ' ' || *q == '\t')
+      *value = 1;
+    else
+      continue; /* a longer name with the same prefix */
+    found = 1;
+  }
+  return found;
+}
+
+/* Appends " <option>" to buf. Returns 0 if it does not fit. */
+static int append_build_option(char *buf, size_t size, const char *option)
+{
+  size_t len = strlen(buf);
+  int n = snprintf(buf + len, size - len, "%s%s", len ? " " : "", option);
+  return n >= 0 && (size_t)n < size - len;
+}
+
+/* LDS of the Hoohash work-group path (hoohash_nl_queue in Hoohash.cl):
+ * double in[3][n] + uint hw[8][n] + uint cnt[2][4], plus a margin for what the
+ * compiler adds (AMD reports 96 bytes more at n = 1024). */
+#define HOOHASH_LDS_BYTES(n) (56u * (cl_ulong)(n) + 32u + 256u)
+
+/*
+ * Hoohash kernel settings chosen by the host, added to the build options
+ * unless the user's options define them:
+ *   HOOHASH_RDNA=1  for AMD RDNA (device name gfx10xx-gfx12xx; gfx8xx/gfx9xx
+ *                   are GCN and CDNA). The compiler defines no target macro.
+ *   HOOHASH_WG_MAX  work-group path size: 1024 on RDNA, 256 elsewhere, halved
+ *                   until its LDS fits the device.
+ * Sets resource->wg_limit, the largest local size the host will launch (the
+ * kernel's HOOHASH_WG_LIMIT if the user sets it, else HOOHASH_WG_MAX).
+ * Returns 0 if the options do not fit the buffer.
+ */
+static int hoohash_build_options(OpenCLResources *resource, const char *kernel_name, char *opts, size_t size)
+{
+  long v;
+  int rdna;
+  char opt[64];
+  /* The auto-tuner's choice goes first, so it counts as defined below. */
+  if (resource->tune_options[0] && !append_build_option(opts, size, resource->tune_options))
+    return 0;
+  if (opencl_build_option_define(opts, "HOOHASH_RDNA", &v))
+    rdna = v != 0;
+  else
+  {
+    rdna = strncmp(resource->device_name, "gfx1", 4) == 0 && strlen(resource->device_name) >= 7;
+    if (rdna && !append_build_option(opts, size, "-DHOOHASH_RDNA=1"))
+      return 0;
+  }
+
+  size_t wg_max;
+  if (opencl_build_option_define(opts, "HOOHASH_WG_MAX", &v))
+    wg_max = v > 0 ? (size_t)v : 1;
+  else
+  {
+    cl_ulong lds = 0;
+    (void)clGetDeviceInfo(resource->device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(lds), &lds, NULL);
+    wg_max = rdna ? 1024 : 256;
+    while (wg_max > 64 && lds > 0 && HOOHASH_LDS_BYTES(wg_max) > lds)
+      wg_max /= 2;
+    snprintf(opt, sizeof(opt), "-DHOOHASH_WG_MAX=%zu", wg_max);
+    if (!append_build_option(opts, size, opt))
+      return 0;
+  }
+
+  resource->wg_limit = wg_max;
+  if (opencl_build_option_define(opts, "HOOHASH_WG_LIMIT", &v) && v > 0)
+    resource->wg_limit = (size_t)v;
+  if (!resource->quiet_build)
+    printf("%s for %s: %s settings, work-group path up to %zu work items%s%s\n", kernel_name, resource->device_name,
+           rdna ? "RDNA" : "generic", wg_max, resource->tune_options[0] ? ", tuned: " : "", resource->tune_options);
+  return 1;
+}
+
 cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResources *resource, const unsigned char *kernel, unsigned int kernel_length, const char *kernel_name, const char **required_extensions, size_t num_required_extensions)
 {
   cl_int err;
@@ -761,7 +862,8 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
   }
 
   // printf("Kernel source size: %u bytes\n", kernel_length);
-  printf("Attempting to create kernel: %s\n", kernel_name);
+  if (!resource->quiet_build)
+    printf("Attempting to create kernel: %s\n", kernel_name);
 
   // Query device capabilities
   char version[128];
@@ -808,7 +910,7 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
 
   // Compile program
   // const char *build_options = "-cl-opt-disable"; // No optimizations.
-  char build_options[512];
+  char build_options[1024];
   const char *build_options_ptr = NULL;
   const char *default_std_opt = NULL;
   if (ctx->config->build_options)
@@ -866,18 +968,20 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
     }
   }
 
-  /*
-   * AMD RDNA (wave32, 128 KB LDS per WGP): the AMD device name is the gfx
-   * target, gfx10xx / gfx11xx / gfx12xx for RDNA (gfx8xx / gfx9xx are GCN and
-   * CDNA). The compiler defines no target macro, so tell the Hoohash kernel;
-   * it then uses its RDNA tuning (1024-item work-groups, 64-VGPR cap). Skipped
-   * if the user's options already set HOOHASH_RDNA.
-   */
-  if (strncmp(resource->device_name, "gfx1", 4) == 0 && strlen(resource->device_name) >= 7 &&
-      (!build_options_ptr || !strstr(build_options_ptr, "HOOHASH_RDNA")))
+  /* Matrix-step tuning options (see hoohash_build_options): both kernels use
+   * the same work-group path. */
+  resource->wg_limit = 0;
+  if (strcmp(kernel_name, "Hoohash_hash") == 0 || strcmp(kernel_name, "Pepepow_hash") == 0)
   {
-    size_t len = build_options_ptr ? strlen(build_options) : 0;
-    snprintf(build_options + len, sizeof(build_options) - len, "%s-DHOOHASH_RDNA=1", len ? " " : "");
+    if (!build_options_ptr)
+      build_options[0] = '\0';
+    if (!hoohash_build_options(resource, kernel_name, build_options, sizeof(build_options)))
+    {
+      fprintf(stderr, "Build options too long for %s\n", resource->device_name);
+      clReleaseProgram(resource->program);
+      resource->program = NULL;
+      return CL_INVALID_BUILD_OPTIONS;
+    }
     build_options_ptr = build_options;
   }
 
@@ -974,6 +1078,10 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
     return err;
   }
 
+  resource->kernel_num_args = 0;
+  (void)clGetKernelInfo(resource->kernel, CL_KERNEL_NUM_ARGS, sizeof(resource->kernel_num_args),
+                        &resource->kernel_num_args, NULL);
+
   err = calculate_work_sizes(ctx, resource);
   if (err != CL_SUCCESS)
   {
@@ -984,7 +1092,8 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
   }
 
   resource->debug_telemetry = (ctx->config->debug == 1);
-  printf("Kernel %s compiled for %s\n", kernel_name, resource->device_name);
+  if (!resource->quiet_build)
+    printf("Kernel %s compiled for %s\n", kernel_name, resource->device_name);
   return CL_SUCCESS;
 }
 
@@ -1047,6 +1156,7 @@ cl_int load_opencl_kernel_binary(StratumContext *ctx, OpenCLResources *resource,
     return err;
   }
 
+  resource->wg_limit = 0; /* unknown build options */
   err = clBuildProgram(resource->program, 1, &resource->device, NULL, NULL, NULL);
   if (err != CL_SUCCESS)
   {
@@ -1066,6 +1176,9 @@ cl_int load_opencl_kernel_binary(StratumContext *ctx, OpenCLResources *resource,
     resource->program = NULL;
     return err;
   }
+  resource->kernel_num_args = 0;
+  (void)clGetKernelInfo(resource->kernel, CL_KERNEL_NUM_ARGS, sizeof(resource->kernel_num_args),
+                        &resource->kernel_num_args, NULL);
   err = calculate_work_sizes(ctx, resource);
   if (err != CL_SUCCESS)
   {
@@ -1206,6 +1319,10 @@ cl_int run_opencl_hoohash_kernel(OpenCLResources *resource, cl_ulong global_work
   err |= clSetKernelArg(resource->kernel, 5, sizeof(cl_mem), &resource->target_buf);
   err |= clSetKernelArg(resource->kernel, 6, sizeof(cl_mem), &resource->result_buf);
   err |= clSetKernelArg(resource->kernel, 7, sizeof(cl_mem), &resource->matrix_scaled_buf);
+  // 0 = the kernel's compiled NL_BATCH_WG. Kernels from older .cl files
+  // (--opencl-kernel) have no such argument.
+  if (resource->kernel_num_args > 8)
+    err |= clSetKernelArg(resource->kernel, 8, sizeof(cl_uint), &resource->nl_batch_wg);
   if (err != CL_SUCCESS)
   {
     fprintf(stderr, "Setting kernel arguments failed for %s: %d\n", resource->device_name, err);
@@ -1316,6 +1433,9 @@ cl_int run_opencl_pepepow_kernel(OpenCLResources *resource, cl_ulong global_work
   err |= clSetKernelArg(resource->kernel, 4, sizeof(cl_mem), &resource->target_buf);
   err |= clSetKernelArg(resource->kernel, 5, sizeof(cl_mem), &resource->result_buf);
   err |= clSetKernelArg(resource->kernel, 6, sizeof(cl_mem), &resource->matrix_scaled_buf);
+  // 7: NL_BATCH_WG (0 = the kernel's compiled value); older .cl files lack it.
+  if (resource->kernel_num_args > 7)
+    err |= clSetKernelArg(resource->kernel, 7, sizeof(cl_uint), &resource->nl_batch_wg);
   if (err != CL_SUCCESS)
   {
     fprintf(stderr, "Setting kernel arguments failed for %s: %d\n", resource->device_name, err);

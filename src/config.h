@@ -8,6 +8,10 @@
 
 #define MAX_STRATUM_URLS 16
 
+#define GPU_AUTOTUNE_OFF 0
+#define GPU_AUTOTUNE_AUTO 1
+#define GPU_AUTOTUNE_FORCE 2
+
 struct StratumConfig
 {
   char *pool_ip;
@@ -42,6 +46,8 @@ struct HoominerConfig
   char *benchmark_json;  // --benchmark-json: write benchmark results to this file as JSON
   int benchmark_verify;  // --benchmark-verify: nonces checked one by one against the CPU per GPU
   char *opencl_kernel_path; // --opencl-kernel: load the OpenCL kernel source from this file instead of the embedded copy
+  int gpu_autotune;         // --gpu-autotune: GPU_AUTOTUNE_OFF / _AUTO (cached) / _FORCE
+  char *gpu_tune_file;      // --gpu-tune-file: auto-tuner cache (default: hoominer-tune.json next to the executable)
   bool debug;
   int selected_gpus[256];
   int selected_gpus_num;

@@ -21,6 +21,8 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
   config->benchmark_json = NULL;
   config->benchmark_verify = 4096;
   config->opencl_kernel_path = NULL;
+  config->gpu_autotune = GPU_AUTOTUNE_AUTO;
+  config->gpu_tune_file = NULL;
   config->cpu_threads = 0;
   config->debug = false;
   config->opencl_optimization_level = 2;
@@ -80,6 +82,23 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
       config->benchmark_verify = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--opencl-kernel") && i + 1 < argc)
       config->opencl_kernel_path = argv[++i];
+    else if (!strcmp(argv[i], "--gpu-autotune") && i + 1 < argc)
+    {
+      const char *mode = argv[++i];
+      if (!strcmp(mode, "off") || !strcmp(mode, "0"))
+        config->gpu_autotune = GPU_AUTOTUNE_OFF;
+      else if (!strcmp(mode, "auto") || !strcmp(mode, "on") || !strcmp(mode, "1"))
+        config->gpu_autotune = GPU_AUTOTUNE_AUTO;
+      else if (!strcmp(mode, "force"))
+        config->gpu_autotune = GPU_AUTOTUNE_FORCE;
+      else
+      {
+        fprintf(stderr, "--gpu-autotune: expected auto, off or force, got '%s'\n", mode);
+        exit(1);
+      }
+    }
+    else if (!strcmp(argv[i], "--gpu-tune-file") && i + 1 < argc)
+      config->gpu_tune_file = argv[++i];
     else if (!strcmp(argv[i], "--debug"))
       config->debug = true;
     else if (!strcmp(argv[i], "--api-port") && i + 1 < argc)
@@ -231,6 +250,8 @@ void show_config(char **argv)
   printf("--benchmark-json <file>\t\tWith --benchmark: also write the results to <file> as JSON.\n");
   printf("--benchmark-verify <n>\t\tWith --benchmark: check <n> nonces one by one against the CPU reference per GPU (default 4096, 0 = off).\n");
   printf("--opencl-kernel <file>\t\tLoad the OpenCL kernel source from <file> instead of the copy built into the binary.\n");
+  printf("--gpu-autotune <mode>\t\tOpenCL Hoohash kernel settings per GPU: auto (default: tune once per GPU model, driver and kernel, then reuse), off (built-in defaults), force (tune again).\n");
+  printf("--gpu-tune-file <file>\t\tWhere --gpu-autotune keeps its results (default: hoominer-tune.json next to the executable).\n");
   printf("--gpu-ids <bus-id list>\t\t\tSelect which GPU's to use, separate bus id's with comma (if not specified all devices will be used).\n");
   printf("--opencl-o <level>\t\t\tSelect OpenCL compile time optimization level.\n");
   printf("--gpu-work-multiplier <level>\t\tMultiplier for the initial GPU batch size (OpenCL global work size / CUDA grid size).\n");
