@@ -15,6 +15,11 @@ Check this list before trying an idea, so dead ends are not repeated.
   `x - floor(x)` is exact and the same as `fract(x)` here.
 - Only `(ulong)product[i]` mod 256 (summed in pairs) reaches the final BLAKE3.
 - RDNA2 fp64 runs at 1/16 of the fp32 rate: every fp64 op on the hot path counts.
+- Measured (scratch timing harness + CPU simulation of the chain, run #4 kernel): ~133 nonlinear steps per hash
+  (3.3%), often in runs (mean 1.7): a High step adds ~1e-5 and a v=0 step adds exactly 0, so the next step is
+  nonlinear again. A wave runs ~2x more nonlinear phases than a lane needs (270 vs 133 at NL_BATCH 32).
+- Cost model fitted to an NL_BATCH sweep (16..128): one nonlinear phase ~ 51 linear iterations. The kernel
+  with the nonlinear code present but never taken runs 17 MH/s, so ~85% of the time is the nonlinear phase.
 
 ## Experiments
 
@@ -23,10 +28,11 @@ Check this list before trying an idea, so dead ends are not repeated.
 | 0 | baseline (f4d5acc) | 969 kH/s | - |
 | 1 | Lanes advance through the chain on their own; the linear step loops until a lane needs the nonlinear step (max NL_BATCH=64 iterations), then the nonlinear step runs once for every waiting lane | 1.99 MH/s, +105% (run #2; #3 after rebuild 1.98) | The wave used to run the fp64 transcendental code whenever any lane needed it (~48% of steps). Now each lane waits until most of the wave needs it, so the wave runs it ~80-100 times per hash, not ~2000. Exact: same operations in the same order per lane, only the scheduling changed. |
 | 2 | Exact integer test for `TransformFactor(acc) <= 0.02`: `acc mod 1024 <= 0x147AE147AE147B * 2^-48`, read from the mantissa/exponent bits in 48-bit fixed point | 2.48 MH/s, +25% (run #4; #5 embedded rebuild 2.46) | Removes fp64 mul+floor+sub+cmp (1/16 rate) from every one of the ~7000 linear iteration-times per hash; only the fp64 mul and add are left. Exact by construction (x/1024 and y-floor(y) are exact, so it is an exact real comparison); verified. |
+| 3 | NL_BATCH 64 -> 32 (harness sweep: 8 1.88, 16 2.47, 24 2.69, 32 2.79, 48 2.67, 64 2.58, 96 2.24, 128 2.02 MH/s) | 2.71 MH/s, +9.3% (run #6) | Fewer idle linear iterations per hash (8.3k vs 12.8k) for a few more nonlinear phases (270 vs 228); the fitted model puts the optimum at 32. |
 
 ## Ideas not yet tried (most promising first)
 
-- Tune NL_BATCH (16/32/128/4096) and work-group size (64/128): the batch length sets how long finished lanes idle against how often the nonlinear code runs.
+- Work-group size (64/128) not tried yet.
 - Host-side table T[k][v] = mat_scaled[k]*v (512 KB, same single rounding) removes the per-step fp64 mul and the nibble->double load; only the fp64 add is left on the hot path.
 - Skip v == 0 steps (acc + 0 == acc exactly): 1/16 of the steps.
 - Nonlinear path: share one sincos between the Medium and Intermediate branches (only exact if OCML sin and sincos agree bit for bit, so verification has to decide).

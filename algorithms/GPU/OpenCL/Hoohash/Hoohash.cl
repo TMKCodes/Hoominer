@@ -780,7 +780,7 @@ __constant double NIBBLE_VALUE[16] = {0.0, 1.0, 2.0,  3.0,  4.0,  5.0,  6.0,  7.
 // that are waiting. Without this, a wave runs the nonlinear code whenever any
 // one lane needs it (~48% of steps for 32 lanes at ~2% per lane).
 #ifndef NL_BATCH
-#define NL_BATCH 64
+#define NL_BATCH 32
 #endif
 
 #define HOOHASH_STEPS 4096u
