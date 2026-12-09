@@ -45,24 +45,39 @@ Check this list before trying an idea, so dead ends are not repeated.
 | 17 | NL results written back in place (each lane remembers its queue slot from atomic_inc; res[] and own[] dropped, LDS -10.5 KB at 768), which lets 1024-lane work-groups fit (56 KB); 1024 at a 64-VGPR cap. Tuning gated to RDNA: the host adds -DHOOHASH_RDNA=1 for gfx10xx-gfx12xx (compiler defines no target macro); GCN/CDNA and other vendors keep 256 lanes, no VGPR cap | 6.32 MH/s, +4.1% (run #24, -n 3: 6.40/6.32/6.16; #25 with the RDNA gate: 6.43/6.17/6.31). Harness: in-place alone at 768 6.35 vs 6.36 (neutral); 1024/80 5.46, 1024/64 6.66, 1024/56 6.66, 1024/48 6.53, 896/64 6.64, 768/64 6.30, 512/64 6.36 | Bigger groups again fill the eval waves better; 1024 needs 16 waves/SIMD (<= 64 VGPRs) to fit two groups per WGP, so at 80 VGPRs it lost occupancy. Only measured on gfx1032: the RDNA gate keeps the earlier 256-lane, uncapped settings on wave64 GCN/CDNA where the register file, LDS per CU and fp64 rate differ. Exact: scheduling only. |
 | 18 | NL_BATCH_WG 16 -> 14 on RDNA (1024-item work-groups); 256-item builds keep 16 | 6.47 MH/s, +2.4% (run #26, -n 3: 6.52/6.44/6.47). Harness sweep at 1024: 10 6.54, 12 6.65, 14 6.74, 16 6.67, 20 6.24; repeat A/B 14 vs 16: 6.74/6.75 vs 6.67/6.65 | With 4x the lanes per work-group the queue fills faster, so a shorter linear phase loses less fill and saves idle linear iterations. Exact: scheduling only. |
 | 19 | Bucket hint from one fp64 mul (input * 1.25e-7) and the fraction bits read as integers, instead of the exact transformFactorOne (mul, floor, sub, 2 fp64 compares) in the queue stage | 6.58 MH/s, +1.7% (run #27, -n 3: 6.64/6.53/6.58; harness 6.74 -> 6.88) | The queue stage runs in sparse waves (a few lanes per wave queue an entry) that pay every fp64 op in full; 3 fewer slow ops per wave per batch. Exact: the bucket only picks the evaluating lane; ForComplex recomputes t1/t2 exactly, so a misbucketed entry near 0.33/0.66 costs time, not correctness. |
+| 20 | ForComplex(x) * v * 1234 done by the evaluating lane (dense eval waves) instead of the owner after the barrier; nibble queued as uchar nib[3][N] (+3 KB LDS, 59 KB) | 6.57 MH/s, -0.2% (run #28, -n 3: 6.67/6.57/6.57; harness 6.88 -> 6.97) - reverted | Equal in the miner: 2 fp64 muls per sparse wave per batch were too small to see, and the extra LDS byte read/write and LDS footprint ate the rest. Not worth it alone; could be bundled with a future change that moves more of the queue stage into the dense stage. |
+
+## Where the time goes (after run #27, harness)
+
+- Profile by deliberately wrong variants (ktime.py): ForComplex math ~48%, queue/barrier/apply overhead ~18%,
+  linear loop ~34% (at run #15; shares similar after). The eval waves are ~89% of the 133/32 floor in a CPU
+  schedule model (4.7 wave-evaluations per hash, fill 0.84), so scheduling cannot shrink the ForComplex share
+  much more: a Medium/Intermediate wave is ~140 fp64 ops, 66 of them OCML's Payne-Hanek reduction. Faster math
+  there would have to match OCML bit for bit (the other miner most likely uses non-exact math).
+- Linear loop: ~58 SIMD-cycles per wave-iteration, 32 of them the fp64 mul + add; ~66% lane efficiency
+  (lanes idle waiting for the wave). Ending the phase earlier (#14) or a shorter batch costs more batches.
+- Occupancy and work-group size mattered most this session: 80 VGPRs (#15), 768 (#16), 1024 + 64 VGPRs (#17).
+- Harness-only screens (no bench entry): `#pragma unroll 2` on the linear loop 6.88 vs 6.90 (the compiler did not
+  unroll); host table T[k][v] = mat_scaled[k]*v (512 KB global) at 256 items: 5.13 without, 5.39 with a one-step
+  prefetch vs 5.28 (+2%, needs a host buffer change; not retested at 1024).
 
 ## Ideas not yet tried (most promising first)
 
-- Target: another miner reaches +10 MH/s on this card, ~2x above run #11.
-- Linear loop is now the larger cost (~70 instructions/step, ISA via `-save-temps` build option in a scratch
-  pyopencl build). The `hoohash_nibble` 4-way select compiles to divergent branches (v_cmpx/s_cbranch): keep the
-  hash nibbles in LDS (32 B per lane, prefetched like mat_scaled) or a rolling register instead.
-- Several nonlinear rounds per batch: after a High step (adds ~1e-5) or another tiny add, the next step is
-  nonlinear again (runs average 1.7), and that lane now waits a whole NL_BATCH_WG of linear steps. Loop the
-  queue/evaluate/apply stage while enough lanes need it again.
-- Bucket by the argument branch too (x/a is an fp64 division taken by 25% of inputs) or by Medium vs
-  Intermediate exp, inside the existing buckets.
-- Host-side table T[k][v] = mat_scaled[k]*v (512 KB, same single rounding) removes the per-step fp64 mul and the
-  nibble->double load; only the fp64 add is left on the hot path.
-- Work-group size 128 / 64 with the LDS queue (needs a host change: local size is the device max, 256).
-- Lanes that finish their hash early idle until the work-group is done; refilling them with new nonces needs
-  host changes (nonce accounting). Simulation says only ~+4% on top of the queue.
-- cl_khr_subgroups is available (OpenCL C 2.0 only; the miner builds with -cl-std=CL1.2): a wave vote could end
-  the linear loop adaptively.
-- Dead ends so far: building the nibble double from bits or converting (double)nib (slower than the
-  NIBBLE_VALUE load), NL_BATCH far from 32 in the per-lane path, NL_BATCH_WG below 12.
+- Target: another miner reaches ~10 MH/s on this card, ~1.5x above run #27.
+- Two hash chains per lane: when one waits for the nonlinear phase, the lane steps the other, attacking the ~66%
+  linear-loop efficiency without more batches. Big rewrite; register pressure is the risk (now capped at 64).
+- Host table T[k][v] with prefetch (+2% at 256 in the harness; retest at 1024, where L2 pressure differs).
+- Move more of the queue stage (input = mat*hashMod*v + nonceMod, 3 fp64) into dense waves: needs a two-pass
+  queue (unsorted append, then a dense pass computes input + bucket) and a third barrier. #20 (moving just the
+  apply muls) was neutral alone, so bundle them.
+- Reduce real register pressure (BLAKE3 code: byte arrays, unrolled rounds) so the 64-VGPR cap spills less, or
+  try 1024 items at 56 VGPRs again after that.
+- Lanes that finish their hash early idle until the work-group is done (worse at 1024 items); refilling them needs
+  host nonce accounting. Simulation said ~+4% at 256.
+- Retune on other GPUs: the RDNA gate (-DHOOHASH_RDNA=1 from the host for gfx10xx-12xx) applies 1024 items,
+  64 VGPRs and NL_BATCH_WG 14, all measured only on gfx1032. GCN/CDNA keep 256, no cap, NL_BATCH_WG 16.
+- Dead ends so far: building the nibble double from bits or converting (double)nib (slower than a table
+  lookup, retested in #13), NL_BATCH far from 32 in the per-lane path, NL_BATCH_WG below 12 or above 16, a
+  branch-free masked word select (#10), 6 buckets by division (#11), 32-bit nl test (#12), wave-vote early exit
+  of the linear phase (#14), work-groups below 256 (128: 3.59, 64: 2.76 MH/s), several NL rounds per batch (model:
+  only -5% linear iterations for +22% rounds).
