@@ -712,6 +712,17 @@ inline bool hoohash_nl_needed(double x) {
   return e < 4 || r <= 0x147AE147AE147Bul;
 }
 
+// Same test for 0 <= x < 2^23 (a row sum, see HOOHASH_ADVANCE_WG): e <= 22,
+// so the shift e - 4 needs no clamp to 63.
+inline bool hoohash_nl_needed23(double x) {
+  ulong b = as_ulong(x);
+  int e = (int)((b >> 52) & 0x7FFul) - 1023;
+  ulong m = (b & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
+  uint sh = (uint)max(e - 4, 0);
+  ulong r = (m << sh) & 0x3FFFFFFFFFFFFFFul;
+  return e < 4 || r <= 0x147AE147AE147Bul;
+}
+
 // The reference retries with forComplex * 0.1 while the result is NaN or inf,
 // and returns complexValue * rounds. That never happens here: every input is
 // finite (mat <= 1e6, hashMod < 2^32, v <= 15, nonceMod <= 255), every
@@ -804,8 +815,8 @@ inline ulong hoohash_trunc_u64(double x) {
   ulong b = as_ulong(x);
   int e = (int)((b >> 52) & 0x7FFul) - 1023;
   ulong m = (b & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
-  ulong t = e <= 52 ? (m >> (uint)clamp(52 - e, 0, 63))
-                    : (m << (uint)clamp(e - 52, 0, 63));
+  // Right shift only: a row sum is < 2^23 (see HOOHASH_ADVANCE_WG).
+  ulong t = m >> (uint)clamp(52 - e, 0, 63);
   return e < 0 ? 0ul : t;
 }
 
@@ -1016,7 +1027,7 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
         uint nib_n = HNIB(kn);
         acc += t;
         t = mat_tab[16u * kn + nib_n];
-        nl = hoohash_nl_needed(acc);
+        nl = hoohash_nl_needed23(acc);
         HOOHASH_ADVANCE_WG()
         nib = nib_n;
       }
@@ -1053,8 +1064,13 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     uint nM = c[0], nI = c[1], nH = c[2], nA = c[3];
     // The other parity's counters were last read before the previous barrier
     // and are next incremented after the coming one.
-    for (uint i = lid; i < 4u; i += lsz)
-      q->cnt[parity ^ 1u][i] = 0u;
+    if (lid == 0u) {
+      __local uint *c2 = q->cnt[parity ^ 1u];
+      c2[0] = 0u;
+      c2[1] = 0u;
+      c2[2] = 0u;
+      c2[3] = 0u;
+    }
     if (nA == 0u)
       break; // uniform: every lane read the same counters
     uint total = nM + nI + nH;
@@ -1069,7 +1085,7 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
       double scaledByVector = transformedInput * v;
       double out = scaledByVector * multiplier;
       acc += out;
-      nl = hoohash_nl_needed(acc);
+      nl = hoohash_nl_needed23(acc);
       HOOHASH_ADVANCE_WG()
     }
     parity ^= 1u;

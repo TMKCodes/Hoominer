@@ -56,6 +56,7 @@ Check this list before trying an idea, so dead ends are not repeated.
 | 28 | 32-bit nl test (funnel shift of the mantissa, tie on the low 26 bits) after #27, as an if (compiler if-converts it) or as a boolean expression; also the 64-bit test without the min(.., 63) clamp | harness: if 7.14, bool 7.41, no-clamp 7.51 vs 7.53 - reverted | The 64-bit shift and compare are cheaper than assumed; the 32-bit forms need more ops (same finding as #12). |
 | 29 | Queue stage reuses the loop's nibble instead of re-reading it from LDS; lane 0 resets the other parity's counters (was a strided loop that reloads lid from scratch each batch) | harness: both 7.47 vs 7.53 (-0.7%); counter reset alone 7.54 vs 7.52 (+0.3%, noise) - reverted | Keeping nib live past the loop costs a register under the 64-VGPR cap. |
 | 30 | NL_BATCH_WG 14 -> 13 on RDNA (re-sweep after #27: 12 7.46, 13 7.63, 14 7.31-7.53, 15 7.43, 16 7.42; A/B 13 vs 14 +0.6%) | 7.53 MH/s, +0.5% (run #33, -n 3: 7.53/7.51/7.56) | A cheaper linear iteration moves the optimum slightly; marginal. |
+| 31 | Reverted small exact changes stacked (asked for): #21 trunc right shift (now only the per-lane path), #28 nl test without the 63 clamp, #29 lane-0 counter reset; with #29's nibble reuse as well | 7.58 MH/s, +0.6% (run #34, -n 3: 7.63/7.58/7.56); harness +0.15% (7.63 vs 7.61), with the nibble reuse -0.8% | The neutral items do not add up to a real gain: the total is within run-to-run noise. Kept as harmless simplifications; the nibble reuse stays out. |
 
 ## Where the time goes (after run #27, harness)
 
