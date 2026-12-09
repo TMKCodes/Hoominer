@@ -933,8 +933,14 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 #define HOOHASH_WG_MAX 256
 #endif
 #endif
+// Linear steps between nonlinear phases. RDNA at 1024 items (harness):
+// 10 6.54, 12 6.65, 14 6.74, 16 6.67, 20 6.24 MH/s; 256 items: 16 best.
 #ifndef NL_BATCH_WG
+#if HOOHASH_TUNE_RDNA
+#define NL_BATCH_WG 14
+#else
 #define NL_BATCH_WG 16
+#endif
 #endif
 
 typedef struct {
