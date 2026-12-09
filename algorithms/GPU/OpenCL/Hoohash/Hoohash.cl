@@ -1101,7 +1101,23 @@ __kernel void Pepepow_hash(const ulong local_size, const ulong start_nonce,
   }
 }
 
-__kernel void Hoohash_hash(const ulong local_size, const ulong start_nonce,
+// Register cap (AMD only). Uncapped, the kernel needs ~124 VGPRs, so a
+// SIMD holds 8 waves (2 work-groups of 256 per CU) and a work-group waiting at
+// a barrier leaves few waves to hide latency. At 80 VGPRs it holds 12 waves.
+// The compiler spills ~107 registers to scratch, almost all in the BLAKE3 and
+// per-lane-fallback code that runs once per hash, not in the work-group loop.
+// Harness sweep: 64 5.33, 72 5.57, 76 5.57, 80 5.57, 84 5.48, 88 5.48,
+// 96 5.50, uncapped 5.28 MH/s. -DHOOHASH_MAX_VGPR=0 turns it off.
+#ifndef HOOHASH_MAX_VGPR
+#define HOOHASH_MAX_VGPR 80
+#endif
+#if (defined(__AMDGCN__) || defined(__AMDGPU__)) && HOOHASH_MAX_VGPR > 0
+#define HOOHASH_KERNEL_ATTR __attribute__((amdgpu_num_vgpr(HOOHASH_MAX_VGPR)))
+#else
+#define HOOHASH_KERNEL_ATTR
+#endif
+
+__kernel HOOHASH_KERNEL_ATTR void Hoohash_hash(const ulong local_size, const ulong start_nonce,
                            __global uchar *previous_header,
                            __global long *timestamp, __global const double *matrix,
                            __global uchar *target,
