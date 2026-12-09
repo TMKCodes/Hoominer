@@ -928,6 +928,18 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 #define HOOHASH_WG_MAX 256
 #endif
 #endif
+// After the step at k, work-group path: at the end of a row, fold product[i]
+// into the result bytes. The reference's scaledValues[r] =
+// ((ulong)product[2r] + (ulong)product[2r + 1]) & 0xFF needs only the low byte
+// of floor(product). A row sum is at most 64 terms of at most
+// 15 * 1234 * e^sqrt(2) < 76200 (linear terms <= 1500), so 0 <= acc < 2^23:
+// with acc = M * 2^(E - 1075), floor(acc) = (M >> 30) >> (1045 - E) for
+// 1023 <= E <= 1045 and 0 for E < 1023 (acc < 1). M >> 30 < 2^23 is one funnel
+// shift of the high and low words. The bytes collect in cur (the newest in the
+// low byte) and every 4 row pairs cur is shifted into the result words
+// w0..w7 (big-endian result bytes), so most row ends cost a few VALU ops.
+#define HOOHASH_ADVANCE_WG()                                                     {                                                                                if ((k & 63u) == 63u) {                                                          uint ahi_ = as_uint2(acc).y, alo_ = as_uint2(acc).x;                           uint ex_ = (ahi_ >> 20) & 0x7FFu;                                              uint m30_ = (((ahi_ & 0xFFFFFu) | 0x100000u) << 2) | (alo_ >> 30);             uint p_ = ex_ >= 1023u ? m30_ >> (1045u - ex_) : 0u;                           uint ncur_ = (cur << 8) | ((prev + p_) & 0xFFu);                               bool odd_ = (k & 64u) != 0u;                                                   cur = odd_ ? ncur_ : cur;                                                      prev = p_; /* read at the next odd row only after the even row sets it */       if ((k & 511u) == 511u) {                                                        w0 = w1; w1 = w2; w2 = w3; w3 = w4;                                            w4 = w5; w5 = w6; w6 = w7; w7 = cur;                                         }                                                                              acc = 0.0;                                                                   }                                                                              k++;                                                                         }
+
 // Linear steps between nonlinear phases. RDNA at 1024 items (harness):
 // 10 6.54, 12 6.65, 14 6.74, 16 6.67, 20 6.24 MH/s; 256 items: 16 best.
 #ifndef NL_BATCH_WG
@@ -942,7 +954,9 @@ typedef struct {
   // ForComplex inputs per bucket; the evaluating lane overwrites each entry
   // with its result, and the owner reads it back from the slot it queued in.
   double in[3][HOOHASH_WG_MAX];
-  uint hw[8][HOOHASH_WG_MAX]; // hash words H[i] per lane (nibble source)
+  // Hash words per lane, nibble-reversed: nibble j of H[i] (from the top) is
+  // at bits 4j..4j+3, so step k's nibble is at bit 4 * (k & 7) of word k >> 3.
+  uint hw[8][HOOHASH_WG_MAX];
   uint cnt[2][4]; // per batch parity: bucket sizes and active lanes
 } hoohash_nl_queue;
 
@@ -961,27 +975,28 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
       (double)(H[0] ^ H[1] ^ H[2] ^ H[3] ^ H[4] ^ H[5] ^ H[6] ^ H[7]);
   double nonceMod = (nonce & 0xFF);
   double multiplier = 1234;
-  ulong words[4];
-  for (int qq = 0; qq < 4; qq++) {
-    ulong w = 0;
-    for (int b = 0; b < 8; b++) {
-      w = (w << 8) | (ulong)hashBytes[qq * 8 + b];
-    }
-    words[qq] = w;
-  }
-  ulong w0 = words[0], w1 = words[1], w2 = words[2], w3 = words[3];
 
   const uint lid = (uint)get_local_id(0);
   const uint lsz = (uint)get_local_size(0);
-  for (int i = 0; i < 8; i++)
-    q->hw[i][lid] = H[i];
+  for (int i = 0; i < 8; i++) {
+    uint x = as_uint(as_uchar4(H[i]).s3210); // byte swap
+    q->hw[i][lid] = ((x >> 4) & 0x0F0F0F0Fu) | ((x & 0x0F0F0F0Fu) << 4);
+  }
   __local const uint *hwl = &q->hw[0][lid];
-#define HNIB(kk) ((hwl[(((kk) >> 3) & 7u) * HOOHASH_WG_MAX] >> (28u - 4u * ((kk) & 7u))) & 15u)
+// OpenCL masks shift counts to 5 bits: x >> (kk << 2) == x >> (4 * (kk & 7)).
+// On AMD, v_bfe_u32 uses only the low 5 bits of its offset as well, which
+// the compiler does not exploit by itself (it keeps an extra AND).
+#if defined(__AMDGCN__) || defined(__AMDGPU__)
+#define HNIB(kk) __builtin_amdgcn_ubfe(hwl[__builtin_amdgcn_ubfe((kk), 3u, 3u) * HOOHASH_WG_MAX], (kk) << 2, 4u)
+#else
+#define HNIB(kk) ((hwl[(((kk) >> 3) & 7u) * HOOHASH_WG_MAX] >> ((kk) << 2)) & 15u)
+#endif
   for (uint i = lid; i < 8u; i += lsz)
     q->cnt[i >> 2][i & 3u] = 0u;
   barrier(CLK_LOCAL_MEM_FENCE);
 
-  ulong s0 = 0, s1 = 0, s2 = 0, s3 = 0, prev = 0;
+  uint w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
+  uint cur = 0, prev = 0;
   double acc = 0.0; // product[k >> 6]
   bool nl = true;   // TransformFactor(0.0) <= 0.02
   uint k = 0;
@@ -998,12 +1013,11 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
           break;
         uint kn = min(k + 1u, HOOHASH_STEPS - 1u);
         uint nib_n = HNIB(kn);
-        double t_n = mat_tab[16u * kn + nib_n];
         acc += t;
+        t = mat_tab[16u * kn + nib_n];
         nl = hoohash_nl_needed(acc);
-        hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
+        HOOHASH_ADVANCE_WG()
         nib = nib_n;
-        t = t_n;
       }
     }
     __local uint *c = q->cnt[parity];
@@ -1055,10 +1069,12 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
       double out = scaledByVector * multiplier;
       acc += out;
       nl = hoohash_nl_needed(acc);
-      hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
+      HOOHASH_ADVANCE_WG()
     }
     parity ^= 1u;
   }
+  ulong s0 = ((ulong)w0 << 32) | w1, s1 = ((ulong)w2 << 32) | w3;
+  ulong s2 = ((ulong)w4 << 32) | w5, s3 = ((ulong)w6 << 32) | w7;
   for (int i = 0; i < 8; i++) {
     result[i] = hashBytes[i] ^ (uchar)(s0 >> (56 - 8 * i));
     result[8 + i] = hashBytes[8 + i] ^ (uchar)(s1 >> (56 - 8 * i));
