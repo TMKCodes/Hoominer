@@ -1,0 +1,1201 @@
+#pragma OPENCL EXTENSION cl_khr_fp64 : enable
+#pragma OPENCL EXTENSION cl_khr_int64_base_atomics : enable
+#pragma OPENCL SELECT_ROUNDING_MODE rte
+#pragma OPENCL FP_CONTRACT OFF
+
+#define BLAKE3_VERSION_STRING "1.8.2"
+#define BLAKE3_KEY_LEN 32
+#define BLAKE3_OUT_LEN 32
+#define BLAKE3_BLOCK_LEN 64
+#define BLAKE3_CHUNK_LEN 1024
+#define BLAKE3_MAX_DEPTH 54
+#define BLAKE3_BLOCK_LEN_LOG2 6
+#define BLAKE3_CHUNK_LEN_LOG2 10
+#define DOMAIN_HASH_SIZE 32
+#define RANDOM_TYPE_LEAN 0
+#define RANDOM_TYPE_XOSHIRO 1
+#define COMPLEX_TRANSFORM_MULTIPLIER 0.000001
+#define PI 3.14159265358979323846
+
+__constant uint IV[8] = {0x6A09E667UL, 0xBB67AE85UL, 0x3C6EF372UL,
+                         0xA54FF53AUL, 0x510E527FUL, 0x9B05688CUL,
+                         0x1F83D9ABUL, 0x5BE0CD19UL};
+
+enum blake3_flags {
+  CHUNK_START = 1 << 0,
+  CHUNK_END = 1 << 1,
+  PARENT = 1 << 2,
+  ROOT = 1 << 3,
+  KEYED_HASH = 1 << 4,
+  DERIVE_KEY_CONTEXT = 1 << 5,
+  DERIVE_KEY_MATERIAL = 1 << 6,
+};
+
+typedef struct {
+  uint cv[8];
+  ulong chunk_counter;
+  uchar buf[BLAKE3_BLOCK_LEN];
+  uchar buf_len;
+  uchar blocks_compressed;
+  uchar flags;
+} blake3_chunk_state;
+
+typedef struct {
+  uint key[8];
+  blake3_chunk_state chunk;
+  uchar cv_stack_len;
+  // Inputs here are at most 80 bytes (a single chunk), so no chaining value is
+  // ever pushed and cv_stack_len stays 0. The full 55-entry stack (1760 bytes
+  // of private memory per work item) is unnecessary.
+  uchar cv_stack[2 * BLAKE3_OUT_LEN];
+} blake3_hasher;
+
+typedef struct {
+  uint input_cv[8];
+  ulong counter;
+  uchar block[BLAKE3_BLOCK_LEN];
+  uchar block_len;
+  uchar flags;
+} output_t;
+
+__constant uchar MSG_SCHEDULE[7][16] = {
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
+    {3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
+    {10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
+    {12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
+    {9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
+    {11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
+};
+
+uint clz_own(ulong x) {
+  if (x == 0)
+    return 64;
+  uint n = 0;
+  while (!(x & (1UL << 63))) {
+    x <<= 1;
+    n++;
+  }
+  return n;
+}
+
+void chunk_state_init(blake3_chunk_state *self, const uint key[8],
+                      uchar flags) {
+  self->cv[0] = key[0];
+  self->cv[1] = key[1];
+  self->cv[2] = key[2];
+  self->cv[3] = key[3];
+  self->cv[4] = key[4];
+  self->cv[5] = key[5];
+  self->cv[6] = key[6];
+  self->cv[7] = key[7];
+  self->chunk_counter = 0;
+  for (int i = 0; i < BLAKE3_BLOCK_LEN; i++) {
+    self->buf[i] = 0;
+  }
+  self->buf_len = 0;
+  self->blocks_compressed = 0;
+  self->flags = flags;
+}
+
+size_t chunk_state_len(const blake3_chunk_state *self) {
+  return (BLAKE3_BLOCK_LEN * (size_t)self->blocks_compressed) +
+         ((size_t)self->buf_len);
+}
+
+uchar chunk_state_maybe_start_flag(const blake3_chunk_state *self) {
+  return (self->blocks_compressed == 0) ? CHUNK_START : 0;
+}
+
+output_t make_output(const uint input_cv[8],
+                     const uchar block[BLAKE3_BLOCK_LEN], uchar block_len,
+                     ulong counter, uchar flags) {
+  output_t ret;
+  for (int i = 0; i < 8; i++) {
+    ret.input_cv[i] = input_cv[i];
+  }
+  for (int i = 0; i < BLAKE3_BLOCK_LEN; i++) {
+    ret.block[i] = block[i];
+  }
+  ret.block_len = block_len;
+  ret.counter = counter;
+  ret.flags = flags;
+  return ret;
+}
+
+output_t chunk_state_output(const blake3_chunk_state *self) {
+  uchar block_flags =
+      self->flags | chunk_state_maybe_start_flag(self) | CHUNK_END;
+  return make_output(self->cv, self->buf, self->buf_len, self->chunk_counter,
+                     block_flags);
+}
+
+uint load32(const void *src) {
+  const uchar *p = (const uchar *)src;
+  return ((uint)(p[0]) << 0) | ((uint)(p[1]) << 8) | ((uint)(p[2]) << 16) |
+         ((uint)(p[3]) << 24);
+}
+// __attribute__((noinline))
+uint counter_low(ulong counter) { return (uint)counter; }
+
+// __attribute__((noinline))
+uint counter_high(ulong counter) { return (uint)(counter >> 32); }
+
+uint rotr32(uint w, uint c) { return (w >> c) | (w << (32 - c)); }
+
+void g(uint *state, size_t a, size_t b, size_t c, size_t d, uint x, uint y) {
+  state[a] = state[a] + state[b] + x;
+  state[d] = rotr32(state[d] ^ state[a], 16);
+  state[c] = state[c] + state[d];
+  state[b] = rotr32(state[b] ^ state[c], 12);
+  state[a] = state[a] + state[b] + y;
+  state[d] = rotr32(state[d] ^ state[a], 8);
+  state[c] = state[c] + state[d];
+  state[b] = rotr32(state[b] ^ state[c], 7);
+}
+
+void round_fn(uint state[16], const uint *msg, size_t round) {
+  g(state, 0, 4, 8, 12, msg[MSG_SCHEDULE[round][0]],
+    msg[MSG_SCHEDULE[round][1]]);
+  g(state, 1, 5, 9, 13, msg[MSG_SCHEDULE[round][2]],
+    msg[MSG_SCHEDULE[round][3]]);
+  g(state, 2, 6, 10, 14, msg[MSG_SCHEDULE[round][4]],
+    msg[MSG_SCHEDULE[round][5]]);
+  g(state, 3, 7, 11, 15, msg[MSG_SCHEDULE[round][6]],
+    msg[MSG_SCHEDULE[round][7]]);
+  g(state, 0, 5, 10, 15, msg[MSG_SCHEDULE[round][8]],
+    msg[MSG_SCHEDULE[round][9]]);
+  g(state, 1, 6, 11, 12, msg[MSG_SCHEDULE[round][10]],
+    msg[MSG_SCHEDULE[round][11]]);
+  g(state, 2, 7, 8, 13, msg[MSG_SCHEDULE[round][12]],
+    msg[MSG_SCHEDULE[round][13]]);
+  g(state, 3, 4, 9, 14, msg[MSG_SCHEDULE[round][14]],
+    msg[MSG_SCHEDULE[round][15]]);
+}
+
+void compress_pre(uint state[16], const uint cv[8],
+                  const uchar block[BLAKE3_BLOCK_LEN], uchar block_len,
+                  ulong counter, uchar flags) {
+  if (block_len > BLAKE3_BLOCK_LEN) {
+    block_len = BLAKE3_BLOCK_LEN;
+  }
+  uint block_words[16];
+  for (int i = 0; i < 16; i++) {
+    block_words[i] = load32(block + 4 * i);
+  }
+  for (int i = 0; i < 8; i++) {
+    state[i] = cv[i];
+    state[i + 8] = IV[i];
+  }
+  state[12] = counter_low(counter);
+  state[13] = counter_high(counter);
+  state[14] = (uint)block_len;
+  state[15] = (uint)flags;
+  for (int i = 0; i < 7; i++) {
+    round_fn(state, block_words, i);
+  }
+}
+
+void blake3_compress_in_place_portable(uint cv[8],
+                                       const uchar block[BLAKE3_BLOCK_LEN],
+                                       uchar block_len, ulong counter,
+                                       uchar flags) {
+  uint state[16];
+  compress_pre(state, cv, block, block_len, counter, flags);
+  for (int i = 0; i < 8; i++) {
+    cv[i] = state[i] ^ state[i + 8];
+  }
+}
+
+output_t parent_output(const uchar block[BLAKE3_BLOCK_LEN], const uint key[8],
+                       uchar flags) {
+  return make_output(key, block, BLAKE3_BLOCK_LEN, 0, flags | PARENT);
+}
+
+void blake3_compress_in_place(uint cv[8], const uchar block[BLAKE3_BLOCK_LEN],
+                              uchar block_len, ulong counter, uchar flags) {
+  blake3_compress_in_place_portable(cv, block, block_len, counter, flags);
+}
+
+void store32(uchar *dst, uint w) {
+  dst[0] = (uchar)(w >> 0);
+  dst[1] = (uchar)(w >> 8);
+  dst[2] = (uchar)(w >> 16);
+  dst[3] = (uchar)(w >> 24);
+}
+
+void store_cv_words(uchar bytes_out[32], uint cv_words[8]) {
+  for (int i = 0; i < 8; i++) {
+    store32(&bytes_out[i * 4], cv_words[i]);
+  }
+}
+
+void output_chaining_value(__private const output_t *self,
+                           __private uchar cv[32]) {
+  uint cv_words[8];
+  for (int i = 0; i < 8; i++) {
+    cv_words[i] = self->input_cv[i];
+  }
+  blake3_compress_in_place(cv_words, self->block, self->block_len,
+                           self->counter, self->flags);
+  store_cv_words(cv, cv_words);
+}
+// __attribute__((noinline))
+uint highest_one(ulong x) {
+  if (x == 0ul)
+    return 0u;
+  // clz(x) is defined for x!=0; return index (1..64)
+  return 64u - (uint)clz_own(x);
+}
+
+void hasher_merge_cv_stack(blake3_hasher *self, ulong total_len) {
+  size_t post_merge_stack_len = (size_t)highest_one(total_len | 1);
+  while (self->cv_stack_len > post_merge_stack_len) {
+    uchar *parent_node =
+        &self->cv_stack[(self->cv_stack_len - 2) * BLAKE3_OUT_LEN];
+    output_t output = parent_output(parent_node, self->key, self->chunk.flags);
+    output_chaining_value(&output, parent_node);
+    self->cv_stack_len -= 1;
+  }
+}
+
+void hasher_push_cv(blake3_hasher *self, uchar new_cv[BLAKE3_OUT_LEN],
+                    ulong chunk_counter) {
+  hasher_merge_cv_stack(self, chunk_counter);
+  for (int i = 0; i < BLAKE3_OUT_LEN; i++) {
+    self->cv_stack[self->cv_stack_len * BLAKE3_OUT_LEN + i] = new_cv[i];
+  }
+  self->cv_stack_len += 1;
+}
+
+size_t chunk_state_fill_buf(blake3_chunk_state *self, const uchar *input,
+                            size_t input_len) {
+  size_t take = BLAKE3_BLOCK_LEN - ((size_t)self->buf_len);
+  if (take > input_len) {
+    take = input_len;
+  }
+  uchar *dest = self->buf + ((size_t)self->buf_len);
+  for (size_t i = 0; i < take; i++) {
+    dest[i] = input[i];
+  }
+  self->buf_len += (uchar)take;
+  return take;
+}
+
+void chunk_state_update(blake3_chunk_state *self, const uchar *input,
+                        size_t input_len) {
+  if (self->buf_len > 0) {
+    size_t take = chunk_state_fill_buf(self, (const uchar *)input, input_len);
+    input += take;
+    input_len -= take;
+    if (input_len > 0) {
+      blake3_compress_in_place(
+          self->cv, self->buf, BLAKE3_BLOCK_LEN, self->chunk_counter,
+          self->flags | chunk_state_maybe_start_flag(self));
+      self->blocks_compressed += 1;
+      self->buf_len = 0;
+      for (int i = 0; i < BLAKE3_BLOCK_LEN; i++) {
+        self->buf[i] = 0;
+      }
+    }
+  }
+  while (input_len > BLAKE3_BLOCK_LEN) {
+    blake3_compress_in_place(self->cv, input, BLAKE3_BLOCK_LEN,
+                             self->chunk_counter,
+                             self->flags | chunk_state_maybe_start_flag(self));
+    self->blocks_compressed += 1;
+    input += BLAKE3_BLOCK_LEN;
+    input_len -= BLAKE3_BLOCK_LEN;
+  }
+  chunk_state_fill_buf(self, (const uchar *)input, input_len);
+}
+
+void chunk_state_reset(blake3_chunk_state *self, const uint key[8],
+                       ulong chunk_counter) {
+  self->cv[0] = key[0];
+  self->cv[1] = key[1];
+  self->cv[2] = key[2];
+  self->cv[3] = key[3];
+  self->cv[4] = key[4];
+  self->cv[5] = key[5];
+  self->cv[6] = key[6];
+  self->cv[7] = key[7];
+  self->chunk_counter = chunk_counter;
+  self->blocks_compressed = 0;
+  for (int i = 0; i < BLAKE3_BLOCK_LEN; i++) {
+    self->buf[i] = 0;
+  }
+  self->buf_len = 0;
+}
+// __attribute__((noinline))
+ulong round_down_to_power_of_2(ulong x) {
+  if (x == 0ul)
+    return 0ul;
+  x |= x >> 1;
+  x |= x >> 2;
+  x |= x >> 4;
+  x |= x >> 8;
+  x |= x >> 16;
+  x |= x >> 32;
+  return x - (x >> 1);
+}
+
+void hash_one_portable(const uchar *input, size_t blocks, const uint key[8],
+                       ulong counter, uchar flags, uchar flags_start,
+                       uchar flags_end, uchar out[BLAKE3_OUT_LEN]) {
+  uint cv[8];
+  for (int i = 0; i < 8; i++) {
+    cv[i] = key[i];
+  }
+  uchar block_flags = flags | flags_start;
+  while (blocks > 0) {
+    if (blocks == 1) {
+      block_flags |= flags_end;
+    }
+    blake3_compress_in_place_portable(cv, input, BLAKE3_BLOCK_LEN, counter,
+                                      block_flags);
+    input = &input[BLAKE3_BLOCK_LEN];
+    blocks -= 1;
+    block_flags = flags;
+  }
+  store_cv_words(out, cv);
+}
+
+#if defined(BLAKE3_ENABLE_TREEHASH)
+
+void blake3_hash_many_portable(const uchar *const *inputs, size_t num_inputs,
+                               size_t blocks, const uint key[8], ulong counter,
+                               bool increment_counter, uchar flags,
+                               uchar flags_start, uchar flags_end, uchar *out) {
+  while (num_inputs > 0) {
+    hash_one_portable(inputs[0], blocks, key, counter, flags, flags_start,
+                      flags_end, out);
+    if (increment_counter) {
+      counter += 1;
+    }
+    inputs += 1;
+    num_inputs -= 1;
+    out = &out[BLAKE3_OUT_LEN];
+  }
+}
+
+void blake3_hash_many(const uchar *const *inputs, size_t num_inputs,
+                      size_t blocks, const uint key[8], ulong counter,
+                      bool increment_counter, uchar flags, uchar flags_start,
+                      uchar flags_end, uchar *out) {
+  blake3_hash_many_portable(inputs, num_inputs, blocks, key, counter,
+                            increment_counter, flags, flags_start, flags_end,
+                            out);
+}
+
+size_t compress_parents_parallel(const uchar *child_chaining_values,
+                                 size_t num_chaining_values, const uint key[8],
+                                 uchar flags, uchar *out) {
+  const uchar *parents_array[2];
+  size_t parents_array_len = 0;
+  while (num_chaining_values - (2 * parents_array_len) >= 2) {
+    parents_array[parents_array_len] =
+        &child_chaining_values[2 * parents_array_len * BLAKE3_OUT_LEN];
+    parents_array_len += 1;
+  }
+  blake3_hash_many(parents_array, parents_array_len, 1, key, 0, false,
+                   flags | PARENT, 0, 0, out);
+  if (num_chaining_values > 2 * parents_array_len) {
+    for (size_t i = 0; i < BLAKE3_OUT_LEN; i++) {
+      out[parents_array_len * BLAKE3_OUT_LEN + i] =
+          child_chaining_values[2 * parents_array_len * BLAKE3_OUT_LEN + i];
+    }
+    return parents_array_len + 1;
+  }
+  return parents_array_len;
+}
+
+size_t blake3_simd_degree(void) { return 1; }
+
+size_t compress_chunks_parallel(const uchar *input, size_t input_len,
+                                const uint key[8], ulong chunk_counter,
+                                uchar flags, uchar *out) {
+  const uchar *chunks_array[1];
+  size_t input_position = 0;
+  size_t chunks_array_len = 0;
+  while (input_len - input_position >= BLAKE3_CHUNK_LEN) {
+    chunks_array[chunks_array_len] = &input[input_position];
+    input_position += BLAKE3_CHUNK_LEN;
+    chunks_array_len += 1;
+  }
+  blake3_hash_many(chunks_array, chunks_array_len,
+                   BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN, key, chunk_counter,
+                   true, flags, CHUNK_START, CHUNK_END, out);
+  if (input_len > input_position) {
+    ulong counter = chunk_counter + (ulong)chunks_array_len;
+    blake3_chunk_state chunk_state;
+    chunk_state_init(&chunk_state, key, flags);
+    chunk_state.chunk_counter = counter;
+    chunk_state_update(&chunk_state, &input[input_position],
+                       input_len - input_position);
+    output_t output = chunk_state_output(&chunk_state);
+    output_chaining_value(&output, &out[chunks_array_len * BLAKE3_OUT_LEN]);
+    return chunks_array_len + 1;
+  }
+  return chunks_array_len;
+}
+
+size_t left_subtree_len(size_t input_len) {
+  size_t full_chunks = (input_len - 1) / BLAKE3_CHUNK_LEN;
+  return round_down_to_power_of_2(full_chunks) * BLAKE3_CHUNK_LEN;
+}
+
+size_t blake3_compress_subtree_wide(const uchar *input, size_t input_len,
+                                    const uint key[8], ulong chunk_counter,
+                                    uchar flags, uchar *out, bool use_tbb) {
+  if (input_len <= blake3_simd_degree() * BLAKE3_CHUNK_LEN) {
+    return compress_chunks_parallel(input, input_len, key, chunk_counter, flags,
+                                    out);
+  }
+  size_t left_input_len = left_subtree_len(input_len);
+  size_t right_input_len = input_len - left_input_len;
+  const uchar *right_input = &input[left_input_len];
+  ulong right_chunk_counter =
+      chunk_counter + (ulong)(left_input_len / BLAKE3_CHUNK_LEN);
+  uchar cv_array[2 * 2 * BLAKE3_OUT_LEN];
+  size_t degree = blake3_simd_degree();
+  if (left_input_len > BLAKE3_CHUNK_LEN && degree == 1) {
+    degree = 2;
+  }
+  uchar *right_cvs = &cv_array[degree * BLAKE3_OUT_LEN];
+  size_t left_n = blake3_compress_subtree_wide(
+      input, left_input_len, key, chunk_counter, flags, cv_array, use_tbb);
+  size_t right_n = blake3_compress_subtree_wide(right_input, right_input_len,
+                                                key, right_chunk_counter, flags,
+                                                right_cvs, use_tbb);
+  if (left_n == 1) {
+    for (size_t i = 0; i < 2 * BLAKE3_OUT_LEN; i++) {
+      out[i] = cv_array[i];
+    }
+    return 2;
+  }
+  size_t num_chaining_values = left_n + right_n;
+  return compress_parents_parallel(cv_array, num_chaining_values, key, flags,
+                                   out);
+}
+
+void compress_subtree_to_parent_node(const uchar *input, size_t input_len,
+                                     const uint key[8], ulong chunk_counter,
+                                     uchar flags, uchar out[2 * BLAKE3_OUT_LEN],
+                                     bool use_tbb) {
+  uchar cv_array[2 * BLAKE3_OUT_LEN];
+  size_t num_cvs = blake3_compress_subtree_wide(
+      input, input_len, key, chunk_counter, flags, cv_array, use_tbb);
+  for (size_t i = 0; i < 2 * BLAKE3_OUT_LEN; i++) {
+    out[i] = cv_array[i];
+  }
+}
+
+#endif
+
+void blake3_hasher_update_base(blake3_hasher *self, __private void *input,
+                               size_t input_len, bool use_tbb) {
+  (void)use_tbb;
+  if (input_len == 0) {
+    return;
+  }
+  chunk_state_update(&self->chunk, (const uchar *)input, input_len);
+}
+
+void hasher_init_base(blake3_hasher *self, uint key[8], uchar flags) {
+  for (int i = 0; i < 8; i++) {
+    self->key[i] = key[i];
+  }
+  chunk_state_init(&self->chunk, key, flags);
+  self->cv_stack_len = 0;
+}
+
+void blake3_hasher_init(blake3_hasher *self) {
+  uint local_IV[8];
+  for (int i = 0; i < 8; i++) {
+    local_IV[i] = IV[i];
+  }
+  hasher_init_base(self, local_IV, 0);
+}
+
+void blake3_hasher_update(blake3_hasher *self, __private void *input,
+                          ulong input_len) {
+  bool use_tbb = false;
+  blake3_hasher_update_base(self, input, input_len, use_tbb);
+}
+
+void blake3_compress_xof_portable(uint cv[8], uchar block[BLAKE3_BLOCK_LEN],
+                                  uchar block_len, ulong counter, uchar flags,
+                                  uchar out[64]) {
+  uint state[16];
+  compress_pre(state, cv, block, block_len, counter, flags);
+  for (int i = 0; i < 8; i++) {
+    store32(&out[i * 4], state[i] ^ state[i + 8]);
+    store32(&out[(i + 8) * 4], state[i + 8] ^ cv[i]);
+  }
+}
+
+void blake3_compress_xof(uint cv[8], uchar block[BLAKE3_BLOCK_LEN],
+                         uchar block_len, ulong counter, uchar flags,
+                         uchar out[64]) {
+  blake3_compress_xof_portable(cv, block, block_len, counter, flags, out);
+}
+
+void blake3_xof_many(uint cv[8], uchar block[BLAKE3_BLOCK_LEN], uchar block_len,
+                     ulong counter, uchar flags, uchar out[64],
+                     size_t outblocks) {
+  if (outblocks == 0) {
+    return;
+  }
+  for (size_t i = 0; i < outblocks; ++i) {
+    uchar private_out[64];
+    blake3_compress_xof(cv, block, block_len, counter + i, flags, private_out);
+    for (int j = 0; j < 64; j++) {
+      out[64 * i + j] = private_out[j];
+    }
+  }
+}
+
+void output_root_bytes(__private output_t *self, ulong seek,
+                       __private uchar *out, size_t out_len) {
+  if (out_len == 0) {
+    return;
+  }
+  ulong output_block_counter = seek >> 6;
+  size_t offset_within_block = (size_t)(seek & 63ul);
+  uchar wide_buf[64];
+  if (offset_within_block) {
+    blake3_compress_xof(self->input_cv, (uchar *)self->block, self->block_len,
+                        output_block_counter, self->flags | ROOT, wide_buf);
+    size_t available_bytes = 64 - offset_within_block;
+    size_t bytes = out_len > available_bytes ? available_bytes : out_len;
+    for (size_t i = 0; i < bytes; i++) {
+      out[i] = wide_buf[offset_within_block + i];
+    }
+    out += bytes;
+    out_len -= bytes;
+    output_block_counter += 1;
+  }
+  if (out_len / 64) {
+    blake3_xof_many(self->input_cv, (uchar *)self->block, self->block_len,
+                    output_block_counter, self->flags | ROOT, out,
+                    out_len / 64);
+  }
+  output_block_counter += out_len / 64;
+  out += out_len & -64;
+  out_len -= out_len & -64;
+  if (out_len) {
+    blake3_compress_xof(self->input_cv, (uchar *)self->block, self->block_len,
+                        output_block_counter, self->flags | ROOT, wide_buf);
+    for (size_t i = 0; i < out_len; i++) {
+      out[i] = wide_buf[i];
+    }
+  }
+}
+
+void blake3_hasher_finalize_seek(blake3_hasher *self, ulong seek, uchar *out,
+                                 size_t out_len) {
+  if (out_len == 0) {
+    return;
+  }
+  if (self->cv_stack_len == 0) {
+    output_t output = chunk_state_output(&self->chunk);
+    output_root_bytes(&output, seek, out, out_len);
+    return;
+  }
+  output_t output;
+  size_t cvs_remaining;
+  if (chunk_state_len(&self->chunk) > 0) {
+    cvs_remaining = self->cv_stack_len;
+    output = chunk_state_output(&self->chunk);
+  } else {
+    cvs_remaining = self->cv_stack_len - 2;
+    output = parent_output(&self->cv_stack[cvs_remaining * 32], self->key,
+                           self->chunk.flags);
+  }
+  while (cvs_remaining > 0) {
+    cvs_remaining -= 1;
+    uchar parent_block[BLAKE3_BLOCK_LEN];
+    for (int i = 0; i < 32; i++) {
+      parent_block[i] = self->cv_stack[cvs_remaining * 32 + i];
+    }
+    output_chaining_value(&output, &parent_block[32]);
+    output = parent_output(parent_block, self->key, self->chunk.flags);
+  }
+  output_root_bytes(&output, seek, out, out_len);
+}
+
+void blake3_hasher_finalize(blake3_hasher *self, uchar *out, size_t out_len) {
+  blake3_hasher_finalize_seek(self, 0, out, out_len);
+}
+
+void ConvertBytesToUint32Array(uint *H, uchar *bytes) {
+  for (int i = 0; i < 8; i++) {
+    H[i] = ((uint)bytes[i * 4] << 24) | ((uint)bytes[i * 4 + 1] << 16) |
+           ((uint)bytes[i * 4 + 2] << 8) | (uint)bytes[i * 4 + 3];
+  }
+}
+
+double MediumComplexNonLinear(double x) {
+  double sin_x, cos_x;
+  sin_x = sincos(x, &cos_x);
+  return exp(sin_x + cos_x);
+}
+
+double IntermediateComplexNonLinear(double x) {
+  if (x == PI / 2 || x == 3 * PI / 2) {
+    return 0; // Avoid singularity
+  }
+  return sin(x) * sin(x);
+}
+
+double HighComplexNonLinear(double x) { return 1.0 / sqrt(fabs(x) + 1); }
+
+double ComplexNonLinear(double x) {
+  double transformFactorOne = (x * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0 -
+                              floor((x * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0);
+  double transformFactorTwo = (x * COMPLEX_TRANSFORM_MULTIPLIER) / 4.0 -
+                              floor((x * COMPLEX_TRANSFORM_MULTIPLIER) / 4.0);
+  // Same arithmetic as the reference 3x4 branch tree, but with one call site
+  // per nonlinear function: work items that take different argument branches
+  // re-converge before the expensive transcendental code.
+  double a = 1 + transformFactorTwo;
+  double arg;
+  if (transformFactorTwo < 0.25) {
+    arg = x + a;
+  } else if (transformFactorTwo < 0.5) {
+    arg = x - a;
+  } else if (transformFactorTwo < 0.75) {
+    arg = x * a;
+  } else {
+    arg = x / a;
+  }
+  // Medium (exp(sin+cos)) and Intermediate (sin^2) share one sincos, so a wave
+  // with lanes in both runs the expensive argument reduction once, not twice.
+  // Exact: OCML sin(x) and sincos(x) run the same reduction and kernels, so
+  // they agree bit for bit (checked on 1.7e8 arguments, 0 mismatches).
+  if (transformFactorOne < 0.66) {
+    double cos_x;
+    double sin_x = sincos(arg, &cos_x);
+    if (transformFactorOne < 0.33) {
+      return exp(sin_x + cos_x);
+    }
+    if (arg == PI / 2 || arg == 3 * PI / 2) {
+      return 0; // Avoid singularity
+    }
+    return sin_x * sin_x;
+  }
+  return HighComplexNonLinear(arg);
+}
+
+double TransformFactor(double x) {
+  // Multiplying by 2^-10 is bit-identical to dividing by 1024.0 (power-of-two
+  // scaling rounds the same real value), and avoids an fp64 division.
+  const double inv_granularity = 1.0 / 1024.0;
+  return x * inv_granularity - floor(x * inv_granularity);
+}
+
+// Exactly `TransformFactor(x) <= 0.02` for x >= 0, with integer ops only.
+// x/1024 is exact (power-of-two scaling) and y - floor(y) is exact for y >= 0,
+// so the reference test is the exact real comparison
+//   (x mod 1024) <= 1024 * double(0.02) = 0x147AE147AE147B * 2^-48.
+// x = M * 2^(e-52) = (M << (e-4)) * 2^-48, so in 48-bit fixed point both sides
+// are integers and x mod 1024 is the low 58 bits of M << (e-4). Shifted-out
+// bits are multiples of 2^64, so they do not change the value mod 2^58.
+// e < 4 means x < 16 < 20.48, which always passes (this includes 0 and -0).
+inline bool hoohash_nl_needed(double x) {
+  ulong b = as_ulong(x);
+  int e = (int)((b >> 52) & 0x7FFul) - 1023;
+  ulong m = (b & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
+  uint sh = (uint)clamp(e - 4, 0, 63);
+  ulong r = (m << sh) & 0x3FFFFFFFFFFFFFFul;
+  return e < 4 || r <= 0x147AE147AE147Bul;
+}
+
+// The reference retries with forComplex * 0.1 while the result is NaN or inf,
+// and returns complexValue * rounds. That never happens here: every input is
+// finite (mat <= 1e6, hashMod < 2^32, v <= 15, nonceMod <= 255), every
+// argument derived from it is finite (a = 1 + t2 is in [1, 2)), sin/cos of a
+// finite argument are finite, exp(sin + cos) is in [e^-1.5, e^1.5], sin^2 is in
+// [0, 1] and 1 / sqrt(|x| + 1) is in (0, 1]. So the loop body is unreachable
+// and rounds stays 1.0 (x * 1.0 == x). Dropping it removes a second inlined
+// copy of the whole ComplexNonLinear code. (The CPU reference would loop
+// forever in that case, since it never recomputes the value.)
+double ForComplex(double forComplex) { return ComplexNonLinear(forComplex); }
+
+ulong rotl(const ulong x, int k) { return (x << k) | (x >> (64 - k)); }
+
+ulong xoshiro256_next(__global ulong4 *s) {
+  // Unpack the ulong4 state
+  ulong s0 = s->x;
+  ulong s1 = s->y;
+  ulong s2 = s->z;
+  ulong s3 = s->w;
+
+  const ulong result = rotl(s1 * 5, 7) * 9;
+
+  const ulong t = s1 << 17;
+
+  s2 ^= s0;
+  s3 ^= s1;
+  s1 ^= s2;
+  s0 ^= s3;
+  s2 ^= t;
+  s3 = rotl(s3, 45);
+
+  s->x = s0;
+  s->y = s1;
+  s->z = s2;
+  s->w = s3;
+
+  return result;
+}
+
+void print_hash(uchar *hash) {
+  printf("%02x%02x%02x%02x%02x%02x%02x%02x"
+         "%02x%02x%02x%02x%02x%02x%02x%02x"
+         "%02x%02x%02x%02x%02x%02x%02x%02x"
+         "%02x%02x%02x%02x%02x%02x%02x%02x\n",
+         hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+         hash[8], hash[9], hash[10], hash[11], hash[12], hash[13], hash[14],
+         hash[15], hash[16], hash[17], hash[18], hash[19], hash[20], hash[21],
+         hash[22], hash[23], hash[24], hash[25], hash[26], hash[27], hash[28],
+         hash[29], hash[30], hash[31]);
+}
+
+int compare_target(uchar *hash, __global uchar *target) {
+  for (size_t i = 0; i < DOMAIN_HASH_SIZE; i++) {
+    if (hash[i] > target[i])
+      return 1;
+    if (hash[i] < target[i])
+      return -1;
+  }
+  return 0;
+}
+
+// Nibble value as double; a constant-cache load instead of an int->fp64
+// conversion (which runs at the slow fp64 rate on most GPUs).
+__constant double NIBBLE_VALUE[16] = {0.0, 1.0, 2.0,  3.0,  4.0,  5.0,  6.0,  7.0,
+                                      8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0};
+
+// Lanes of a wave advance through the 4096-step chain independently. The
+// cheap linear step runs in a loop that a lane leaves as soon as it needs the
+// expensive nonlinear step; the nonlinear step then runs once for all lanes
+// that are waiting. Without this, a wave runs the nonlinear code whenever any
+// one lane needs it (~48% of steps for 32 lanes at ~2% per lane).
+#ifndef NL_BATCH
+#define NL_BATCH 32
+#endif
+
+#define HOOHASH_STEPS 4096u
+
+// Nibble k&63 of the hash: vector[2i] = hashBytes[i] >> 4, vector[2i+1] = & 0xF.
+inline uint hoohash_nibble(uint k, ulong w0, ulong w1, ulong w2, ulong w3) {
+  uint q = (k >> 4) & 3u;
+  ulong w = q == 0 ? w0 : (q == 1 ? w1 : (q == 2 ? w2 : w3));
+  return (uint)(w >> (60u - 4u * (k & 15u))) & 15u;
+}
+
+// (ulong)x mod 2^64 for finite 0 <= x < 2^64 (truncation), read from the bits.
+// Only the low byte is used, and (a + b) & 0xFF depends only on the low bytes
+// of a and b. Avoids the fp64 -> u64 conversion, which is ~5 slow fp64 ops.
+// x = m * 2^(e-52); e < 0 means x < 1, so the result is 0 (also for -0).
+inline ulong hoohash_trunc_u64(double x) {
+  ulong b = as_ulong(x);
+  int e = (int)((b >> 52) & 0x7FFul) - 1023;
+  ulong m = (b & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
+  ulong t = e <= 52 ? (m >> (uint)clamp(52 - e, 0, 63))
+                    : (m << (uint)clamp(e - 52, 0, 63));
+  return e < 0 ? 0ul : t;
+}
+
+// After the step at k: end of row -> fold product[i] into the scaled bytes.
+inline void hoohash_advance(uint *k, double *acc, ulong *prev, ulong *s0,
+                            ulong *s1, ulong *s2, ulong *s3) {
+  uint kk = *k;
+  if ((kk & 63u) == 63u) {
+    ulong p = hoohash_trunc_u64(*acc);
+    if (kk & 64u) {
+      ulong b = (*prev + p) & 0xFFul;
+      *s0 = (*s0 << 8) | (*s1 >> 56);
+      *s1 = (*s1 << 8) | (*s2 >> 56);
+      *s2 = (*s2 << 8) | (*s3 >> 56);
+      *s3 = (*s3 << 8) | b;
+    } else {
+      *prev = p;
+    }
+    *acc = 0.0;
+  }
+  *k = kk + 1u;
+}
+
+// mat:        the job matrix (only read on the rare nonlinear path).
+// mat_scaled: mat[k] * 0.0001, precomputed on the host once per job with the
+//             same single IEEE rounding as the reference, read on the hot path.
+void HoohashMatrixMultiplication(__global const double *restrict mat,
+                                 __constant double *mat_scaled,
+                                 const uchar *hashBytes, uchar *output,
+                                 ulong nonce) {
+  __private uchar result[32];
+  uint H[8];
+  for (int i = 0; i < 8; i++) {
+    H[i] = ((uint)hashBytes[i * 4] << 24) | ((uint)hashBytes[i * 4 + 1] << 16) |
+           ((uint)hashBytes[i * 4 + 2] << 8) | (uint)hashBytes[i * 4 + 3];
+  }
+  double hashMod =
+      (double)(H[0] ^ H[1] ^ H[2] ^ H[3] ^ H[4] ^ H[5] ^ H[6] ^ H[7]);
+  double nonceMod = (nonce & 0xFF);
+  double multiplier = 1234;
+  ulong words[4];
+  for (int q = 0; q < 4; q++) {
+    ulong w = 0;
+    for (int b = 0; b < 8; b++) {
+      w = (w << 8) | (ulong)hashBytes[q * 8 + b];
+    }
+    words[q] = w;
+  }
+  ulong w0 = words[0], w1 = words[1], w2 = words[2], w3 = words[3];
+
+  ulong s0 = 0, s1 = 0, s2 = 0, s3 = 0, prev = 0;
+  double acc = 0.0; // product[k >> 6]
+  bool nl = true; // TransformFactor(0.0) <= 0.02
+  uint k = 0;
+  while (k < HOOHASH_STEPS) {
+    // mat_scaled[k] is loaded one step ahead, so the load latency overlaps a
+    // whole step instead of stalling the dependent fp64 chain every step.
+    double ms_next = mat_scaled[k];
+    for (uint it = 0; it < NL_BATCH && k < HOOHASH_STEPS; it++) {
+      uint nib = hoohash_nibble(k, w0, w1, w2, w3);
+      // A nonlinear step with v == 0 adds ForComplex(nonceMod) * 0 * 1234 =
+      // +0 (ForComplex is finite and >= 0 for nonceMod in [0, 255]), the same
+      // as the linear formula mat_scaled * 0, so it stays in this loop.
+      if (nl && nib != 0u)
+        break;
+      double ms = ms_next;
+      ms_next = mat_scaled[min(k + 1u, HOOHASH_STEPS - 1u)];
+      double v = NIBBLE_VALUE[nib];
+      double out = ms * v;
+      acc += out;
+      nl = hoohash_nl_needed(acc);
+      hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
+    }
+    if (k < HOOHASH_STEPS && nl) {
+      double v = NIBBLE_VALUE[hoohash_nibble(k, w0, w1, w2, w3)];
+      double matrixScaledByHash = mat[k] * hashMod;
+      double matrixScaledByHashAndVector = matrixScaledByHash * v;
+      double input = matrixScaledByHashAndVector + nonceMod;
+      double transformedInput = ForComplex(input);
+      double scaledByVector = transformedInput * v;
+      double out = scaledByVector * multiplier;
+      acc += out;
+      nl = hoohash_nl_needed(acc);
+      hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
+    }
+  }
+  for (int i = 0; i < 8; i++) {
+    result[i] = hashBytes[i] ^ (uchar)(s0 >> (56 - 8 * i));
+    result[8 + i] = hashBytes[8 + i] ^ (uchar)(s1 >> (56 - 8 * i));
+    result[16 + i] = hashBytes[16 + i] ^ (uchar)(s2 >> (56 - 8 * i));
+    result[24 + i] = hashBytes[24 + i] ^ (uchar)(s3 >> (56 - 8 * i));
+  }
+  blake3_hasher hasher;
+  blake3_hasher_init(&hasher);
+  blake3_hasher_update(&hasher, result, DOMAIN_HASH_SIZE);
+  blake3_hasher_finalize(&hasher, output, DOMAIN_HASH_SIZE);
+}
+
+// Work-group version of the matrix step. The nonlinear step is shared by the
+// whole work-group instead of each wave: lanes that need it queue their
+// ForComplex input in local memory, bucketed by which nonlinear function it
+// will take (Medium | Intermediate | High), and the work-group evaluates the
+// queue densely packed. Waves then get full lanes of mostly one function,
+// instead of running every function's code for a few lanes each. Exact:
+// ForComplex runs unchanged on the same input; the bucket only decides which
+// lane computes it.
+// Larger work-groups fill the nonlinear queue more densely. Tuned on an
+// RX 6600 XT (RDNA2, gfx1032) with the harness: 128 3.59, 256 5.52,
+// 384 6.09, 512 6.25, 768 6.36 MH/s (at 80 VGPRs); 1024 at 64 VGPRs 6.66
+// (two 1024-item work-groups per WGP: 16 waves/SIMD and 2 x 56 KB of LDS).
+// The kernel declares its size with amdgpu_flat_work_group_size and the host
+// uses the kernel's CL_KERNEL_WORK_GROUP_SIZE, above the device default 256.
+// This tuning applies when the host passes -DHOOHASH_RDNA=1 (gfx10xx-gfx12xx);
+// other AMD GPUs (GCN/CDNA: wave64, 64 KB LDS per CU) and other vendors keep
+// 256 and no register cap. Override with -DHOOHASH_WG_MAX / -DHOOHASH_MAX_VGPR.
+#if (defined(__AMDGCN__) || defined(__AMDGPU__)) && defined(HOOHASH_RDNA) && HOOHASH_RDNA
+#define HOOHASH_TUNE_RDNA 1
+#else
+#define HOOHASH_TUNE_RDNA 0
+#endif
+#ifndef HOOHASH_WG_MAX
+#if HOOHASH_TUNE_RDNA
+#define HOOHASH_WG_MAX 1024
+#else
+#define HOOHASH_WG_MAX 256
+#endif
+#endif
+#ifndef NL_BATCH_WG
+#define NL_BATCH_WG 16
+#endif
+
+typedef struct {
+  // ForComplex inputs per bucket; the evaluating lane overwrites each entry
+  // with its result, and the owner reads it back from the slot it queued in.
+  double in[3][HOOHASH_WG_MAX];
+  uint hw[8][HOOHASH_WG_MAX]; // hash words H[i] per lane (nibble source)
+  double nv[16]; // nibble values as double
+  uint cnt[2][4]; // per batch parity: bucket sizes and active lanes
+} hoohash_nl_queue;
+
+// Every work item of the work-group must call this (it has barriers).
+void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
+                                   __constant double *mat_scaled,
+                                   const uchar *hashBytes, uchar *output,
+                                   ulong nonce, __local hoohash_nl_queue *q) {
+  __private uchar result[32];
+  uint H[8];
+  for (int i = 0; i < 8; i++) {
+    H[i] = ((uint)hashBytes[i * 4] << 24) | ((uint)hashBytes[i * 4 + 1] << 16) |
+           ((uint)hashBytes[i * 4 + 2] << 8) | (uint)hashBytes[i * 4 + 3];
+  }
+  double hashMod =
+      (double)(H[0] ^ H[1] ^ H[2] ^ H[3] ^ H[4] ^ H[5] ^ H[6] ^ H[7]);
+  double nonceMod = (nonce & 0xFF);
+  double multiplier = 1234;
+  ulong words[4];
+  for (int qq = 0; qq < 4; qq++) {
+    ulong w = 0;
+    for (int b = 0; b < 8; b++) {
+      w = (w << 8) | (ulong)hashBytes[qq * 8 + b];
+    }
+    words[qq] = w;
+  }
+  ulong w0 = words[0], w1 = words[1], w2 = words[2], w3 = words[3];
+
+  const uint lid = (uint)get_local_id(0);
+  const uint lsz = (uint)get_local_size(0);
+  for (int i = 0; i < 8; i++)
+    q->hw[i][lid] = H[i];
+  __local const uint *hwl = &q->hw[0][lid];
+  // Strided: the work-group may have fewer than 16 work items.
+  for (uint i = lid; i < 16u; i += lsz)
+    q->nv[i] = NIBBLE_VALUE[i];
+#define HNIB(kk) ((hwl[(((kk) >> 3) & 7u) * HOOHASH_WG_MAX] >> (28u - 4u * ((kk) & 7u))) & 15u)
+  for (uint i = lid; i < 8u; i += lsz)
+    q->cnt[i >> 2][i & 3u] = 0u;
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  ulong s0 = 0, s1 = 0, s2 = 0, s3 = 0, prev = 0;
+  double acc = 0.0; // product[k >> 6]
+  bool nl = true;   // TransformFactor(0.0) <= 0.02
+  uint k = 0;
+  uint parity = 0;
+  for (;;) {
+    if (k < HOOHASH_STEPS) {
+      double ms_next = mat_scaled[k];
+      for (uint it = 0; it < NL_BATCH_WG && k < HOOHASH_STEPS; it++) {
+        uint nib = HNIB(k);
+        // v == 0 nonlinear steps add exactly +0 (see HoohashMatrixMultiplication).
+        if (nl && nib != 0u)
+          break;
+        double ms = ms_next;
+        ms_next = mat_scaled[min(k + 1u, HOOHASH_STEPS - 1u)];
+        double v = q->nv[nib];
+        double out = ms * v;
+        acc += out;
+        nl = hoohash_nl_needed(acc);
+        hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
+      }
+    }
+    __local uint *c = q->cnt[parity];
+    bool need = k < HOOHASH_STEPS && nl;
+    double v = 0.0;
+    __local double *slot = 0;
+    if (k < HOOHASH_STEPS)
+      atomic_inc(&c[3]);
+    if (need) {
+      v = NIBBLE_VALUE[HNIB(k)];
+      double matrixScaledByHash = mat[k] * hashMod;
+      double matrixScaledByHashAndVector = matrixScaledByHash * v;
+      double input = matrixScaledByHashAndVector + nonceMod;
+      // Same transformFactorOne as ComplexNonLinear, only used to pick a bucket.
+      double t1 = (input * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0 -
+                  floor((input * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0);
+      uint b = t1 < 0.33 ? 0u : (t1 < 0.66 ? 1u : 2u);
+      slot = &q->in[b][atomic_inc(&c[b])];
+      *slot = input;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint nM = c[0], nI = c[1], nH = c[2], nA = c[3];
+    // The other parity's counters were last read before the previous barrier
+    // and are next incremented after the coming one.
+    for (uint i = lid; i < 4u; i += lsz)
+      q->cnt[parity ^ 1u][i] = 0u;
+    if (nA == 0u)
+      break; // uniform: every lane read the same counters
+    uint total = nM + nI + nH;
+    for (uint j = lid; j < total; j += lsz) {
+      uint b = j < nM ? 0u : (j < nM + nI ? 1u : 2u);
+      uint idx = j - (b == 0u ? 0u : (b == 1u ? nM : nM + nI));
+      q->in[b][idx] = ForComplex(q->in[b][idx]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (need) {
+      double transformedInput = *slot;
+      double scaledByVector = transformedInput * v;
+      double out = scaledByVector * multiplier;
+      acc += out;
+      nl = hoohash_nl_needed(acc);
+      hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
+    }
+    parity ^= 1u;
+  }
+  for (int i = 0; i < 8; i++) {
+    result[i] = hashBytes[i] ^ (uchar)(s0 >> (56 - 8 * i));
+    result[8 + i] = hashBytes[8 + i] ^ (uchar)(s1 >> (56 - 8 * i));
+    result[16 + i] = hashBytes[16 + i] ^ (uchar)(s2 >> (56 - 8 * i));
+    result[24 + i] = hashBytes[24 + i] ^ (uchar)(s3 >> (56 - 8 * i));
+  }
+  blake3_hasher hasher;
+  blake3_hasher_init(&hasher);
+  blake3_hasher_update(&hasher, result, DOMAIN_HASH_SIZE);
+  blake3_hasher_finalize(&hasher, output, DOMAIN_HASH_SIZE);
+}
+
+typedef struct {
+  ulong nonce;
+  uchar hash[32];
+} Result;
+
+__kernel void Pepepow_hash(const ulong local_size, const ulong start_nonce,
+                           __global const uchar *header_template,
+                           __global const double *matrix, __global uchar *target,
+                           volatile __global Result *result,
+                           __constant double *matrix_scaled) {
+#if defined(PAL)
+  int workId = get_group_id(0) * local_size + get_local_id(0);
+#else
+  int workId = get_global_id(0);
+#endif
+
+  uint nonce32 = (uint)(start_nonce + (ulong)workId);
+
+  /* Copy 80-byte header template to private memory and inject BE32(nonce32)
+   * at offset 76, matching the CPU miner's be32enc(&endiandata[19], nonce). */
+  __private uchar header[80];
+  for (int i = 0; i < 80; i++)
+    header[i] = header_template[i];
+  header[76] = (uchar)((nonce32 >> 24) & 0xFF);
+  header[77] = (uchar)((nonce32 >> 16) & 0xFF);
+  header[78] = (uchar)((nonce32 >> 8) & 0xFF);
+  header[79] = (uchar)(nonce32 & 0xFF);
+
+  /* BLAKE3(full 80-byte header with nonce injected) → first_pass */
+  blake3_hasher hasher;
+  blake3_hasher_init(&hasher);
+  blake3_hasher_update(&hasher, header, 80);
+  uchar first_pass[DOMAIN_HASH_SIZE];
+  blake3_hasher_finalize(&hasher, first_pass, DOMAIN_HASH_SIZE);
+
+  /* nonce_val = LE32(header+76) = byte-swap of nonce32, matching the CPU's
+   * le32dec of the BE-stored nonce value. */
+  ulong nonce_val = ((ulong)header[76]) | ((ulong)header[77] << 8) |
+                    ((ulong)header[78] << 16) | ((ulong)header[79] << 24);
+
+  /* Matrix multiply */
+  uchar final_hash[DOMAIN_HASH_SIZE];
+  HoohashMatrixMultiplication(matrix, matrix_scaled, first_pass, final_hash, nonce_val);
+
+  /* Compare final_hash directly (no reversal), matching the CPU miner which
+   * effectively compares final_hash[0] vs target[0] via its double-reversal:
+   * hoohashv110_compute reverses, then CPU compare_target reads from the end.
+   */
+  if (compare_target(final_hash, target) <= 0) {
+    if (atom_cmpxchg(&result->nonce, 0, (ulong)nonce32) == 0) {
+      /* Store the byte-reversed hash so the host-side CPU compare_target
+       * (which reads hash[31] first) also sees final_hash[0] first. */
+      for (int i = 0; i < 32; i++)
+        result->hash[i] = final_hash[DOMAIN_HASH_SIZE - 1 - i];
+    }
+  }
+}
+
+// Register cap (RDNA tuning). Uncapped, the kernel needs ~124 VGPRs: 8 waves
+// per SIMD, and a work-group waiting at a barrier leaves few waves to hide
+// latency. The compiler spills the excess to scratch, almost all in the
+// BLAKE3 and per-lane-fallback code that runs once per hash. At 256-item
+// work-groups: 64 5.33, 72-80 5.57, 84-88 5.48, 96 5.50, uncapped 5.28 MH/s;
+// at 1024: 48 6.53, 56 6.66, 64 6.66, 80 5.46. -DHOOHASH_MAX_VGPR=0 = no cap.
+#ifndef HOOHASH_MAX_VGPR
+#if HOOHASH_TUNE_RDNA
+#define HOOHASH_MAX_VGPR 64
+#else
+#define HOOHASH_MAX_VGPR 0
+#endif
+#endif
+#if (defined(__AMDGCN__) || defined(__AMDGPU__)) && HOOHASH_MAX_VGPR > 0
+#define HOOHASH_VGPR_ATTR __attribute__((amdgpu_num_vgpr(HOOHASH_MAX_VGPR)))
+#else
+#define HOOHASH_VGPR_ATTR
+#endif
+#if defined(__AMDGCN__) || defined(__AMDGPU__)
+#define HOOHASH_KERNEL_ATTR HOOHASH_VGPR_ATTR __attribute__((amdgpu_flat_work_group_size(1, HOOHASH_WG_MAX)))
+#else
+#define HOOHASH_KERNEL_ATTR HOOHASH_VGPR_ATTR
+#endif
+
+__kernel HOOHASH_KERNEL_ATTR void Hoohash_hash(const ulong local_size, const ulong start_nonce,
+                           __global uchar *previous_header,
+                           __global long *timestamp, __global const double *matrix,
+                           __global uchar *target,
+                           volatile __global Result *result,
+                           __constant double *matrix_scaled) {
+#if defined(PAL)
+  int nonceId = get_group_id(0) * local_size + get_local_id(0);
+#else
+  int nonceId = get_global_id(0);
+#endif
+
+  ulong nonce = start_nonce + nonceId;
+  // printf("Trying nonce %lu\n", nonce);
+
+  // Compute BLAKE3 hash
+  blake3_hasher hasher;
+  blake3_hasher_init(&hasher);
+
+  __private uchar private_previous_header[DOMAIN_HASH_SIZE];
+  for (int i = 0; i < DOMAIN_HASH_SIZE; i++) {
+    private_previous_header[i] = previous_header[i];
+  }
+  blake3_hasher_update(&hasher, private_previous_header, DOMAIN_HASH_SIZE);
+  // timestamp_buf holds exactly one long; reading more is out of bounds.
+  __private long private_timestamp = timestamp[0];
+  blake3_hasher_update(&hasher, &private_timestamp, sizeof(long));
+  uchar zeroes[DOMAIN_HASH_SIZE] = {0};
+  blake3_hasher_update(&hasher, zeroes, DOMAIN_HASH_SIZE);
+  blake3_hasher_update(&hasher, &nonce, sizeof(ulong));
+  uchar first_pass[DOMAIN_HASH_SIZE];
+  blake3_hasher_finalize(&hasher, first_pass, DOMAIN_HASH_SIZE);
+
+  // Matrix multiplication. The work-group version needs a local queue entry
+  // per work item; larger work-groups use the per-work-item version. The
+  // branch is uniform for the whole launch.
+  __local hoohash_nl_queue nl_queue;
+  uchar final_hash[DOMAIN_HASH_SIZE];
+  if (get_local_size(0) <= HOOHASH_WG_MAX)
+    HoohashMatrixMultiplicationWG(matrix, matrix_scaled, first_pass, final_hash,
+                                  nonce, &nl_queue);
+  else
+    HoohashMatrixMultiplication(matrix, matrix_scaled, first_pass, final_hash, nonce);
+  // printf("Work item %d incremented nonces_processed\n", nonceId);
+  uchar reversed_hash[DOMAIN_HASH_SIZE];
+  for (size_t i = 0; i < DOMAIN_HASH_SIZE; i++) {
+    reversed_hash[i] = final_hash[DOMAIN_HASH_SIZE - 1 - i];
+  }
+  if (compare_target(reversed_hash, target) <= 0) {
+    if (atom_cmpxchg(&result->nonce, 0, nonce) == 0) {
+      for (int i = 0; i < 32; i++) {
+        result->hash[i] = final_hash[i];
+      }
+    }
+  }
+}

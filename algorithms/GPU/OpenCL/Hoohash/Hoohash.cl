@@ -912,15 +912,23 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 // instead of running every function's code for a few lanes each. Exact:
 // ForComplex runs unchanged on the same input; the bucket only decides which
 // lane computes it.
-// Larger work-groups fill the nonlinear queue more densely (harness, AMD
-// RX 6600 XT: 128 3.59, 256 5.52, 384 6.09, 512 6.25, 640 6.03, 768 6.36 MH/s;
-// 1024 does not fit in 64 KB of LDS). On AMD the kernel declares up to 768
-// work items with amdgpu_flat_work_group_size and the host uses the kernel's
-// CL_KERNEL_WORK_GROUP_SIZE, above the device's default limit of 256. Other
-// vendors keep 256 (the queue is ~18 KB of local memory there, ~53 KB at 768).
+// Larger work-groups fill the nonlinear queue more densely. Tuned on an
+// RX 6600 XT (RDNA2, gfx1032) with the harness: 128 3.59, 256 5.52,
+// 384 6.09, 512 6.25, 768 6.36 MH/s (at 80 VGPRs); 1024 at 64 VGPRs 6.66
+// (two 1024-item work-groups per WGP: 16 waves/SIMD and 2 x 56 KB of LDS).
+// The kernel declares its size with amdgpu_flat_work_group_size and the host
+// uses the kernel's CL_KERNEL_WORK_GROUP_SIZE, above the device default 256.
+// This tuning applies when the host passes -DHOOHASH_RDNA=1 (gfx10xx-gfx12xx);
+// other AMD GPUs (GCN/CDNA: wave64, 64 KB LDS per CU) and other vendors keep
+// 256 and no register cap. Override with -DHOOHASH_WG_MAX / -DHOOHASH_MAX_VGPR.
+#if (defined(__AMDGCN__) || defined(__AMDGPU__)) && defined(HOOHASH_RDNA) && HOOHASH_RDNA
+#define HOOHASH_TUNE_RDNA 1
+#else
+#define HOOHASH_TUNE_RDNA 0
+#endif
 #ifndef HOOHASH_WG_MAX
-#if defined(__AMDGCN__) || defined(__AMDGPU__)
-#define HOOHASH_WG_MAX 768
+#if HOOHASH_TUNE_RDNA
+#define HOOHASH_WG_MAX 1024
 #else
 #define HOOHASH_WG_MAX 256
 #endif
@@ -930,9 +938,9 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 #endif
 
 typedef struct {
-  double in[3][HOOHASH_WG_MAX]; // ForComplex inputs per bucket
-  double res[HOOHASH_WG_MAX];   // ForComplex results, by owner lane
-  ushort own[3][HOOHASH_WG_MAX];
+  // ForComplex inputs per bucket; the evaluating lane overwrites each entry
+  // with its result, and the owner reads it back from the slot it queued in.
+  double in[3][HOOHASH_WG_MAX];
   uint hw[8][HOOHASH_WG_MAX]; // hash words H[i] per lane (nibble source)
   double nv[16]; // nibble values as double
   uint cnt[2][4]; // per batch parity: bucket sizes and active lanes
@@ -1001,6 +1009,7 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     __local uint *c = q->cnt[parity];
     bool need = k < HOOHASH_STEPS && nl;
     double v = 0.0;
+    __local double *slot = 0;
     if (k < HOOHASH_STEPS)
       atomic_inc(&c[3]);
     if (need) {
@@ -1012,9 +1021,8 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
       double t1 = (input * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0 -
                   floor((input * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0);
       uint b = t1 < 0.33 ? 0u : (t1 < 0.66 ? 1u : 2u);
-      uint idx = atomic_inc(&c[b]);
-      q->in[b][idx] = input;
-      q->own[b][idx] = (ushort)lid;
+      slot = &q->in[b][atomic_inc(&c[b])];
+      *slot = input;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     uint nM = c[0], nI = c[1], nH = c[2], nA = c[3];
@@ -1028,11 +1036,11 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     for (uint j = lid; j < total; j += lsz) {
       uint b = j < nM ? 0u : (j < nM + nI ? 1u : 2u);
       uint idx = j - (b == 0u ? 0u : (b == 1u ? nM : nM + nI));
-      q->res[q->own[b][idx]] = ForComplex(q->in[b][idx]);
+      q->in[b][idx] = ForComplex(q->in[b][idx]);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (need) {
-      double transformedInput = q->res[lid];
+      double transformedInput = *slot;
       double scaledByVector = transformedInput * v;
       double out = scaledByVector * multiplier;
       acc += out;
@@ -1111,15 +1119,18 @@ __kernel void Pepepow_hash(const ulong local_size, const ulong start_nonce,
   }
 }
 
-// Register cap (AMD only). Uncapped, the kernel needs ~124 VGPRs, so a
-// SIMD holds 8 waves (2 work-groups of 256 per CU) and a work-group waiting at
-// a barrier leaves few waves to hide latency. At 80 VGPRs it holds 12 waves.
-// The compiler spills ~107 registers to scratch, almost all in the BLAKE3 and
-// per-lane-fallback code that runs once per hash, not in the work-group loop.
-// Harness sweep: 64 5.33, 72 5.57, 76 5.57, 80 5.57, 84 5.48, 88 5.48,
-// 96 5.50, uncapped 5.28 MH/s. -DHOOHASH_MAX_VGPR=0 turns it off.
+// Register cap (RDNA tuning). Uncapped, the kernel needs ~124 VGPRs: 8 waves
+// per SIMD, and a work-group waiting at a barrier leaves few waves to hide
+// latency. The compiler spills the excess to scratch, almost all in the
+// BLAKE3 and per-lane-fallback code that runs once per hash. At 256-item
+// work-groups: 64 5.33, 72-80 5.57, 84-88 5.48, 96 5.50, uncapped 5.28 MH/s;
+// at 1024: 48 6.53, 56 6.66, 64 6.66, 80 5.46. -DHOOHASH_MAX_VGPR=0 = no cap.
 #ifndef HOOHASH_MAX_VGPR
-#define HOOHASH_MAX_VGPR 80
+#if HOOHASH_TUNE_RDNA
+#define HOOHASH_MAX_VGPR 64
+#else
+#define HOOHASH_MAX_VGPR 0
+#endif
 #endif
 #if (defined(__AMDGCN__) || defined(__AMDGPU__)) && HOOHASH_MAX_VGPR > 0
 #define HOOHASH_VGPR_ATTR __attribute__((amdgpu_num_vgpr(HOOHASH_MAX_VGPR)))
@@ -1127,7 +1138,7 @@ __kernel void Pepepow_hash(const ulong local_size, const ulong start_nonce,
 #define HOOHASH_VGPR_ATTR
 #endif
 #if defined(__AMDGCN__) || defined(__AMDGPU__)
-#define HOOHASH_KERNEL_ATTR                                                      HOOHASH_VGPR_ATTR __attribute__((amdgpu_flat_work_group_size(1, HOOHASH_WG_MAX)))
+#define HOOHASH_KERNEL_ATTR HOOHASH_VGPR_ATTR __attribute__((amdgpu_flat_work_group_size(1, HOOHASH_WG_MAX)))
 #else
 #define HOOHASH_KERNEL_ATTR HOOHASH_VGPR_ATTR
 #endif

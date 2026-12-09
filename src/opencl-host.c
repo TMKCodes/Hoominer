@@ -866,6 +866,21 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
     }
   }
 
+  /*
+   * AMD RDNA (wave32, 128 KB LDS per WGP): the AMD device name is the gfx
+   * target, gfx10xx / gfx11xx / gfx12xx for RDNA (gfx8xx / gfx9xx are GCN and
+   * CDNA). The compiler defines no target macro, so tell the Hoohash kernel;
+   * it then uses its RDNA tuning (1024-item work-groups, 64-VGPR cap). Skipped
+   * if the user's options already set HOOHASH_RDNA.
+   */
+  if (strncmp(resource->device_name, "gfx1", 4) == 0 && strlen(resource->device_name) >= 7 &&
+      (!build_options_ptr || !strstr(build_options_ptr, "HOOHASH_RDNA")))
+  {
+    size_t len = build_options_ptr ? strlen(build_options) : 0;
+    snprintf(build_options + len, sizeof(build_options) - len, "%s-DHOOHASH_RDNA=1", len ? " " : "");
+    build_options_ptr = build_options;
+  }
+
   err = clBuildProgram(resource->program, 1, &resource->device, build_options_ptr, NULL, NULL);
   if (err != CL_SUCCESS)
   {
