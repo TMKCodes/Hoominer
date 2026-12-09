@@ -685,6 +685,23 @@ double TransformFactor(double x) {
   return x * inv_granularity - floor(x * inv_granularity);
 }
 
+// Exactly `TransformFactor(x) <= 0.02` for x >= 0, with integer ops only.
+// x/1024 is exact (power-of-two scaling) and y - floor(y) is exact for y >= 0,
+// so the reference test is the exact real comparison
+//   (x mod 1024) <= 1024 * double(0.02) = 0x147AE147AE147B * 2^-48.
+// x = M * 2^(e-52) = (M << (e-4)) * 2^-48, so in 48-bit fixed point both sides
+// are integers and x mod 1024 is the low 58 bits of M << (e-4). Shifted-out
+// bits are multiples of 2^64, so they do not change the value mod 2^58.
+// e < 4 means x < 16 < 20.48, which always passes (this includes 0 and -0).
+inline bool hoohash_nl_needed(double x) {
+  ulong b = as_ulong(x);
+  int e = (int)((b >> 52) & 0x7FFul) - 1023;
+  ulong m = (b & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
+  uint sh = (uint)clamp(e - 4, 0, 63);
+  ulong r = (m << sh) & 0x3FFFFFFFFFFFFFFul;
+  return e < 4 || r <= 0x147AE147AE147Bul;
+}
+
 double ForComplex(double forComplex) {
   double complexValue;
   double rounds = 1.0;
@@ -824,18 +841,18 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 
   ulong s0 = 0, s1 = 0, s2 = 0, s3 = 0, prev = 0;
   double acc = 0.0; // product[k >> 6]
-  double sw = 0.0;
+  bool nl = true; // TransformFactor(0.0) <= 0.02
   uint k = 0;
   while (k < HOOHASH_STEPS) {
-    for (uint it = 0; it < NL_BATCH && k < HOOHASH_STEPS && !(sw <= 0.02);
+    for (uint it = 0; it < NL_BATCH && k < HOOHASH_STEPS && !nl;
          it++) {
       double v = NIBBLE_VALUE[hoohash_nibble(k, w0, w1, w2, w3)];
       double out = mat_scaled[k] * v;
       acc += out;
-      sw = TransformFactor(acc);
+      nl = hoohash_nl_needed(acc);
       hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
     }
-    if (k < HOOHASH_STEPS && sw <= 0.02) {
+    if (k < HOOHASH_STEPS && nl) {
       double v = NIBBLE_VALUE[hoohash_nibble(k, w0, w1, w2, w3)];
       double matrixScaledByHash = mat[k] * hashMod;
       double matrixScaledByHashAndVector = matrixScaledByHash * v;
@@ -844,7 +861,7 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
       double scaledByVector = transformedInput * v;
       double out = scaledByVector * multiplier;
       acc += out;
-      sw = TransformFactor(acc);
+      nl = hoohash_nl_needed(acc);
       hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
     }
   }
