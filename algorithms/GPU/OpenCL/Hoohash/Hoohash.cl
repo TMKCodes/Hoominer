@@ -941,10 +941,11 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 #define HOOHASH_ADVANCE_WG()                                                     {                                                                                if ((k & 63u) == 63u) {                                                          uint ahi_ = as_uint2(acc).y, alo_ = as_uint2(acc).x;                           uint ex_ = (ahi_ >> 20) & 0x7FFu;                                              uint m30_ = (((ahi_ & 0xFFFFFu) | 0x100000u) << 2) | (alo_ >> 30);             uint p_ = ex_ >= 1023u ? m30_ >> (1045u - ex_) : 0u;                           uint ncur_ = (cur << 8) | ((prev + p_) & 0xFFu);                               bool odd_ = (k & 64u) != 0u;                                                   cur = odd_ ? ncur_ : cur;                                                      prev = p_; /* read at the next odd row only after the even row sets it */       if ((k & 511u) == 511u) {                                                        w0 = w1; w1 = w2; w2 = w3; w3 = w4;                                            w4 = w5; w5 = w6; w6 = w7; w7 = cur;                                         }                                                                              acc = 0.0;                                                                   }                                                                              k++;                                                                         }
 
 // Linear steps between nonlinear phases. RDNA at 1024 items (harness):
-// 10 6.54, 12 6.65, 14 6.74, 16 6.67, 20 6.24 MH/s; 256 items: 16 best.
+// 10 6.54, 12 6.65, 14 6.74, 16 6.67, 20 6.24 MH/s; after the linear-loop
+// table and VALU trims: 12 7.46, 13 7.6, 14 7.53, 15 7.43; 256 items: 16 best.
 #ifndef NL_BATCH_WG
 #if HOOHASH_TUNE_RDNA
-#define NL_BATCH_WG 14
+#define NL_BATCH_WG 13
 #else
 #define NL_BATCH_WG 16
 #endif
