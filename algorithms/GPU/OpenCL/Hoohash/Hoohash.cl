@@ -923,6 +923,7 @@ typedef struct {
   double in[3][HOOHASH_WG_MAX]; // ForComplex inputs per bucket
   double res[HOOHASH_WG_MAX];   // ForComplex results, by owner lane
   ushort own[3][HOOHASH_WG_MAX];
+  uint hw[8][HOOHASH_WG_MAX]; // hash words H[i] per lane (nibble source)
   uint cnt[2][4]; // per batch parity: bucket sizes and active lanes
 } hoohash_nl_queue;
 
@@ -953,6 +954,10 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
 
   const uint lid = (uint)get_local_id(0);
   const uint lsz = (uint)get_local_size(0);
+  for (int i = 0; i < 8; i++)
+    q->hw[i][lid] = H[i];
+  __local const uint *hwl = &q->hw[0][lid];
+#define HNIB(kk) ((hwl[(((kk) >> 3) & 7u) * HOOHASH_WG_MAX] >> (28u - 4u * ((kk) & 7u))) & 15u)
   for (uint i = lid; i < 8u; i += lsz)
     q->cnt[i >> 2][i & 3u] = 0u;
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -966,7 +971,7 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     if (k < HOOHASH_STEPS) {
       double ms_next = mat_scaled[k];
       for (uint it = 0; it < NL_BATCH_WG && k < HOOHASH_STEPS; it++) {
-        uint nib = hoohash_nibble(k, w0, w1, w2, w3);
+        uint nib = HNIB(k);
         // v == 0 nonlinear steps add exactly +0 (see HoohashMatrixMultiplication).
         if (nl && nib != 0u)
           break;
@@ -985,7 +990,7 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     if (k < HOOHASH_STEPS)
       atomic_inc(&c[3]);
     if (need) {
-      v = NIBBLE_VALUE[hoohash_nibble(k, w0, w1, w2, w3)];
+      v = NIBBLE_VALUE[HNIB(k)];
       double matrixScaledByHash = mat[k] * hashMod;
       double matrixScaledByHashAndVector = matrixScaledByHash * v;
       double input = matrixScaledByHashAndVector + nonceMod;
