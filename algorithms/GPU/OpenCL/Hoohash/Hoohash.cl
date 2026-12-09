@@ -867,6 +867,9 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
   bool nl = true; // TransformFactor(0.0) <= 0.02
   uint k = 0;
   while (k < HOOHASH_STEPS) {
+    // mat_scaled[k] is loaded one step ahead, so the load latency overlaps a
+    // whole step instead of stalling the dependent fp64 chain every step.
+    double ms_next = mat_scaled[k];
     for (uint it = 0; it < NL_BATCH && k < HOOHASH_STEPS; it++) {
       uint nib = hoohash_nibble(k, w0, w1, w2, w3);
       // A nonlinear step with v == 0 adds ForComplex(nonceMod) * 0 * 1234 =
@@ -874,8 +877,10 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
       // as the linear formula mat_scaled * 0, so it stays in this loop.
       if (nl && nib != 0u)
         break;
+      double ms = ms_next;
+      ms_next = mat_scaled[min(k + 1u, HOOHASH_STEPS - 1u)];
       double v = NIBBLE_VALUE[nib];
-      double out = mat_scaled[k] * v;
+      double out = ms * v;
       acc += out;
       nl = hoohash_nl_needed(acc);
       hoohash_advance(&k, &acc, &prev, &s0, &s1, &s2, &s3);
