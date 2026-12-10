@@ -275,11 +275,15 @@ void process_stratum_message(json_object *message, StratumContext *ctx, MiningSt
           double difficulty = json_object_get_double(diff);
           /*
            * PEPEPOW uses a 65536x difficulty multiplier (same as the reference
-           * miner: sctx->job.diff / 65536.0).  Without this the target is
-           * 65536x too hard and no shares will ever be found.
+           * miner: sctx->job.diff / 65536.0).  Its pools also measure shares
+           * against the job's network target (nbits), not difficulty 1: a share
+           * counts if hash <= block_target / (diff / 65536). The PEPEPOW threads
+           * build that target per job from share_difficulty; global_target only
+           * marks that a difficulty has arrived.
            */
           if (strcmp(ctx->config->algorithm, "pepepow") == 0)
             difficulty /= 65536.0;
+          ms->share_difficulty = difficulty;
           ms->global_target = target_from_pool_difficulty(difficulty, DOMAIN_HASH_SIZE);
           ms->target_generation++;
           if (ctx->config->debug == 1)

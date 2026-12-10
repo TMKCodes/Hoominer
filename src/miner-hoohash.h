@@ -60,6 +60,7 @@ struct QueuedJob
   uint8_t ntime[4];             /* ntime bytes for PEPEPOW submission */
   uint8_t extranonce2[16];      /* extranonce2 bytes used when building this job */
   int     extranonce2_len;      /* length of extranonce2 in bytes */
+  uint8_t block_target[DOMAIN_HASH_SIZE]; /* PEPEPOW: network target from nbits (big-endian) */
   long long timestamp;
   double matrix[64][64];
   volatile int running;
@@ -120,6 +121,10 @@ struct MiningState
   int num_opencl_threads;
   int num_cuda_threads;
   uint8_t *global_target;
+  /* Pool difficulty from mining.set_difficulty after the algorithm's divisor
+   * (PEPEPOW: / 65536). PEPEPOW builds its share target per job from this and
+   * the job's nbits; read under target_mutex. */
+  double share_difficulty;
   char *extranonce;           /* extranonce1 hex string (owned memory) */
   int extranonce2_size;       /* extranonce2 size in bytes (from subscribe response) */
   uint8_t current_en2[16];   /* current extranonce2 value, incremented per job */

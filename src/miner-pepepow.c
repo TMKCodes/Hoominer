@@ -286,6 +286,25 @@ int submit_pepepow_solution(const char *worker, const char *job_id,
 }
 
 /* ---------------------------------------------------------------------------
+ * pepepow_snapshot_target
+ *
+ * PEPEPOW share target for a job: block_target / (pool difficulty / 65536).
+ * Pools measure share difficulty against the job's network target (nbits),
+ * not difficulty 1, so the diff1-based target would be easier than the pool's
+ * by the network difficulty and most shares would be rejected as low
+ * difficulty. Returns 0 until the pool has sent a difficulty.
+ * -------------------------------------------------------------------------*/
+static int pepepow_snapshot_target(MiningState *ms, const uint8_t block_target[DOMAIN_HASH_SIZE],
+                                   uint8_t out[DOMAIN_HASH_SIZE], unsigned int *generation)
+{
+  pthread_mutex_lock(&ms->target_mutex);
+  *generation = ms->target_generation;
+  const double difficulty = ms->share_difficulty;
+  pthread_mutex_unlock(&ms->target_mutex);
+  return target_from_base_and_difficulty(block_target, difficulty, out);
+}
+
+/* ---------------------------------------------------------------------------
  * mining_cpu_thread_pepepow
  *
  * CPU mining thread for PEPEPOW.  Iterates nonces starting at thread_index,
@@ -340,7 +359,7 @@ void *mining_cpu_thread_pepepow(void *arg)
     }
     pthread_mutex_unlock(&ms->job_queue.queue_mutex);
 
-    if (!job_available || !mining_snapshot_target(ms, target, &target_gen))
+    if (!job_available || !pepepow_snapshot_target(ms, current_job.block_target, target, &target_gen))
     {
       sleep_ms(100);
       continue;
@@ -380,7 +399,7 @@ void *mining_cpu_thread_pepepow(void *arg)
     while (ctx->running && ms->job_generation == job_gen)
     {
       if (ms->target_generation != target_gen)
-        mining_snapshot_target(ms, target, &target_gen);
+        pepepow_snapshot_target(ms, current_job.block_target, target, &target_gen);
 
       /*
        * Write nonce as big-endian at offset 76, matching reference miner's
@@ -561,6 +580,10 @@ int pepepow_build_job(QueuedJob *job,
 
   generateHoohashMatrix(matrix_seed, job->matrix);
 
+  /* Network target: pools measure PEPEPOW shares against it (see pepepow_snapshot_target). */
+  if (!target_from_compact((uint32_t)strtoul(nbits_hex, NULL, 16), job->block_target))
+    return -1;
+
   /* Store ntime bytes for submission */
   hex_decode(ntime_hex, job->ntime, 4);
 
@@ -645,11 +668,13 @@ void *mining_opencl_thread_pepepow(void *arg)
     }
     pthread_mutex_unlock(&ms->job_queue.queue_mutex);
 
-    if (!job_available || !mining_snapshot_target(ms, local_target, &target_gen))
+    if (!job_available || !pepepow_snapshot_target(ms, current_job.block_target, local_target, &target_gen))
     {
       sleep_ms(100);
       continue;
     }
+    if (ctx->config->debug == 1 && thread_index == 0)
+      print_hex("PEPEPOW: share target", local_target, DOMAIN_HASH_SIZE);
 
     /* Snapshot job data. */
     double mat[64][64];
@@ -693,7 +718,7 @@ void *mining_opencl_thread_pepepow(void *arg)
       }
 
       if (ms->target_generation != target_gen)
-        mining_snapshot_target(ms, local_target, &target_gen);
+        pepepow_snapshot_target(ms, current_job.block_target, local_target, &target_gen);
 
       uint32_t start_nonce32 = (uint32_t)mining_nonce_take(&region, &pos, global_work_size);
       OpenCLResult result = {0};

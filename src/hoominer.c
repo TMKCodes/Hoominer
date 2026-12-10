@@ -399,6 +399,7 @@ void cleanup(int sig)
       free(ctx->ms->global_target);
       ctx->ms->global_target = NULL;
     }
+    ctx->ms->share_difficulty = 0.0;
     if (ctx->ms->extranonce)
     {
       free(ctx->ms->extranonce);

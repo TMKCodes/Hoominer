@@ -95,6 +95,69 @@ cleanup:
   return target_bytes;
 }
 
+int target_from_compact(uint32_t nbits, uint8_t out[32])
+{
+  memset(out, 0, 32);
+  const uint32_t mantissa = nbits & 0x007FFFFF;
+  const int exponent = (int)(nbits >> 24);
+  if (mantissa == 0 || (nbits & 0x00800000)) /* zero or negative */
+    return 0;
+  /* target = mantissa * 256^(exponent - 3); out is big-endian. */
+  for (int i = 0; i < 3; i++)
+  {
+    const uint8_t byte = (uint8_t)(mantissa >> (8 * (2 - i)));
+    const int pos = 32 - exponent + i;
+    if (pos < 0)
+    {
+      if (byte) /* does not fit in 256 bits */
+        return 0;
+    }
+    else if (pos < 32)
+      out[pos] = byte;
+  }
+  return 1;
+}
+
+int target_from_base_and_difficulty(const uint8_t base[32], double difficulty, uint8_t out[32])
+{
+  if (!(difficulty > 0))
+    return 0;
+
+  mpz_t base_z, target, max;
+  mpf_t num, den;
+  mpz_init(base_z);
+  mpz_init(target);
+  mpz_init(max);
+  mpf_init2(num, 512);
+  mpf_init2(den, 512);
+
+  mpz_import(base_z, 32, 1, 1, 0, 0, base);
+  mpf_set_z(num, base_z);
+  mpf_set_d(den, difficulty);
+  mpf_div(num, num, den);
+  mpf_floor(num, num);
+  mpz_set_f(target, num);
+
+  mpz_setbit(max, 256);
+  mpz_sub_ui(max, max, 1);
+  if (mpz_cmp(target, max) > 0)
+    mpz_set(target, max);
+
+  size_t count = 0;
+  uint8_t buf[32] = {0};
+  mpz_export(buf, &count, 1, 1, 0, 0, target);
+  memset(out, 0, 32);
+  if (count > 0)
+    memcpy(out + (32 - count), buf, count);
+
+  mpz_clear(base_z);
+  mpz_clear(target);
+  mpz_clear(max);
+  mpf_clear(num);
+  mpf_clear(den);
+  return 1;
+}
+
 int compare_target(uint8_t *hash, uint8_t *target, size_t len)
 {
   for (size_t i = 0; i < len; i++)
