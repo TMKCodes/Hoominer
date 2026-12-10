@@ -1035,7 +1035,31 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 // shift of the high and low words. The bytes collect in cur (the newest in the
 // low byte) and every 4 row pairs cur is shifted into the result words
 // w0..w7 (big-endian result bytes), so most row ends cost a few VALU ops.
-#define HOOHASH_ADVANCE_WG()                                                     {                                                                                if ((k & 63u) == 63u) {                                                          uint ahi_ = as_uint2(acc).y, alo_ = as_uint2(acc).x;                           uint ex_ = (ahi_ >> 20) & 0x7FFu;                                              uint m30_ = (((ahi_ & 0xFFFFFu) | 0x100000u) << 2) | (alo_ >> 30);             uint p_ = ex_ >= 1023u ? m30_ >> (1045u - ex_) : 0u;                           uint ncur_ = (cur << 8) | ((prev + p_) & 0xFFu);                               bool odd_ = (k & 64u) != 0u;                                                   cur = odd_ ? ncur_ : cur;                                                      prev = p_; /* read at the next odd row only after the even row sets it */       if ((k & 511u) == 511u) {                                                        w0 = w1; w1 = w2; w2 = w3; w3 = w4;                                            w4 = w5; w5 = w6; w6 = w7; w7 = cur;                                         }                                                                              acc = 0.0;                                                                   }                                                                              k++;                                                                         }
+// K = k << SH (the linear loop keeps k << 9, see below); SH = 0 is k itself.
+// The tests use K1 = (k + 1) << SH: k ends a row iff (k + 1) & 63 == 0, the
+// row is odd iff (k + 1) & 64 == 0 there, and k & 511 == 511 iff
+// (k + 1) & 511 == 0. So the loop keeps only one copy of its step counter.
+#define HOOHASH_ADVANCE_WG_S(K, SH)                                              \
+  {                                                                              \
+    uint K1_ = (K) + (1u << (SH));                                               \
+    if ((K1_ & (63u << (SH))) == 0u) {                                           \
+      uint ahi_ = as_uint2(acc).y, alo_ = as_uint2(acc).x;                       \
+      uint ex_ = (ahi_ >> 20) & 0x7FFu;                                          \
+      uint m30_ = (((ahi_ & 0xFFFFFu) | 0x100000u) << 2) | (alo_ >> 30);         \
+      uint p_ = ex_ >= 1023u ? m30_ >> (1045u - ex_) : 0u;                       \
+      uint ncur_ = (cur << 8) | ((prev + p_) & 0xFFu);                           \
+      bool odd_ = (K1_ & (64u << (SH))) == 0u;                                   \
+      cur = odd_ ? ncur_ : cur;                                                  \
+      prev = p_; /* read at the next odd row only after the even row sets it */ \
+      if ((K1_ & (511u << (SH))) == 0u) {                                        \
+        w0 = w1; w1 = w2; w2 = w3; w3 = w4;                                      \
+        w4 = w5; w5 = w6; w6 = w7; w7 = cur;                                     \
+      }                                                                          \
+      acc = 0.0;                                                                 \
+    }                                                                            \
+    (K) = K1_;                                                                   \
+  }
+#define HOOHASH_ADVANCE_WG() HOOHASH_ADVANCE_WG_S(k, 0)
 
 // Linear steps between nonlinear phases. RDNA at 1024 items (harness):
 // 10 6.54, 12 6.65, 14 6.74, 16 6.67, 20 6.24 MH/s; after the linear-loop
@@ -1117,9 +1141,17 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
 // On AMD, v_bfe_u32 uses only the low 5 bits of its offset as well, which
 // the compiler does not exploit by itself (it keeps an extra AND).
 #if defined(__AMDGCN__) || defined(__AMDGPU__)
+#define HNIB_KB(KK) __builtin_amdgcn_ubfe(*(__local const uint *)((__local const uchar *)hwl + ((KK) & 0x7000u)), (KK) >> 7, 4u)
 #define HNIB(kk) __builtin_amdgcn_ubfe(hwl[__builtin_amdgcn_ubfe((kk), 3u, 3u) * HOOHASH_WG_MAX], (kk) << 2, 4u)
 #else
 #define HNIB(kk) ((hwl[(((kk) >> 3) & 7u) * HOOHASH_WG_MAX] >> ((kk) << 2)) & 15u)
+#define HNIB_KB(KK) ((*(__local const uint *)((__local const uchar *)hwl + ((KK) & 0x7000u)) >> ((KK) >> 7)) & 15u)
+#endif
+// Nibble of step KK >> 9 (K form, see the linear loop).
+#if HOOHASH_WG_MAX == 1024
+#define HNIB_K(KK) HNIB_KB(KK)
+#else
+#define HNIB_K(KK) HNIB((KK) >> 9)
 #endif
   for (uint i = lid; i < 16u; i += lsz)
     q->cnt[i >> 3][i & 7u] = 0u;
@@ -1137,18 +1169,27 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
       // the load latency overlaps a whole step.
       uint nib = HNIB(k);
       double t = mat_tab[16u * k + nib];
-      for (uint it = 0; it < nl_batch && k < HOOHASH_STEPS; it++) {
+      // The loop runs on K = k << 9, from which every per-step value is one op:
+      // the nibble's bit offset 4 * (k & 7) is the low 5 bits of K >> 7, the
+      // table byte offset 128 * k is K >> 2 and, at 1024 items (hash words
+      // 4096 bytes apart), the LDS byte offset of word (k >> 3) & 7 is K & 0x7000.
+      // At most nl_batch steps, and none past the last step: one compare per step.
+      uint K = k << 9;
+      const uint Kend = min(K + (nl_batch << 9), HOOHASH_STEPS << 9);
+      while (K < Kend) {
         // v == 0 nonlinear steps add exactly +0 (see HoohashMatrixMultiplication).
         if (nl && nib != 0u)
           break;
-        uint kn = min(k + 1u, HOOHASH_STEPS - 1u);
-        uint nib_n = HNIB(kn);
+        uint Kn = min(K + 512u, (HOOHASH_STEPS - 1u) << 9);
+        uint nib_n = HNIB_K(Kn);
         acc += t;
-        t = mat_tab[16u * kn + nib_n];
+        t = *(__global const double *)((__global const uchar *)mat_tab +
+                                       ((Kn >> 2) | (nib_n << 3)));
         nl = hoohash_nl_needed23(acc);
-        HOOHASH_ADVANCE_WG()
+        HOOHASH_ADVANCE_WG_S(K, 9)
         nib = nib_n;
       }
+      k = K >> 9;
     }
     __local uint *c = q->cnt[parity];
     bool need = k < HOOHASH_STEPS && nl;
