@@ -807,14 +807,16 @@ inline bool hoohash_nl_needed(double x) {
 // - -2 <= e < 4: x < 16 always passes, and indeed m << (e + 2) < 2^58 <
 //   C << 6 (= 20.48 * 2^54).
 // - e < -2 (x < 0.25, including +0 and denormals): s = 0, m < 2^53 < C << 6.
-// s = max(ebits, 1021) + 3 equals e + 2 mod 64 for e >= -2 and 0 below; the
-// shift uses only the low 6 bits of its count (OpenCL masks it to log2(64)
-// bits, and v_lshlrev_b64 does the same). x >= 0, so hi >> 20 is ebits.
+// s = sub_sat(ebits, 1021) = max(ebits - 1021, 0) is e + 2 for e >= -2 and
+// 0 below (one v_sub_nc_u32 with clamp; it was max(ebits, 1021) + 3, which
+// is the same mod 64 since 1024 = 0 mod 64); the shift uses only the low 6
+// bits of its count (OpenCL masks it to log2(64) bits, and v_lshlrev_b64 does
+// the same). x >= 0, so hi >> 20 is ebits.
 // CPU check against the reference TransformFactor(x) <= 0.02: 4.25e6 inputs
 // (uniform, tiny, +-40 ulps around 1024k + {0, 20, 20.48, 21}), no mismatch.
 inline bool hoohash_nl_needed23(double x) {
   uint hi = as_uint2(x).y, lo = as_uint2(x).x;
-  uint s = max(hi >> 20, 1021u) + 3u;
+  uint s = sub_sat(hi >> 20, 1021u);
   ulong m = ((ulong)((hi & 0xFFFFFu) | 0x100000u) << 32) | lo;
   return (m << s) <= (0x147AE147AE147Bul << 6);
 }
@@ -1080,10 +1082,13 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 // 15 * 1234 * e^sqrt(2) < 76200 (linear terms <= 1500), so 0 <= acc < 2^23:
 // with acc = M * 2^(E - 1075), floor(acc) = (M >> 30) >> (1045 - E) for
 // 1023 <= E <= 1045 and 0 for E < 1023 (acc < 1). M >> 30 < 2^23 is one funnel
-// shift of the high and low words. The bytes collect in cur (the newest in the
+// shift of the high and low words. Without a branch: the shift is
+// 1045 - max(E, 1014), which is 1045 - E for E >= 1023 and 23..31 below, where
+// (M >> 30) >> 23..31 = 0 (M >> 30 < 2^23; also for acc = 0, E = 0, where the
+// implicit bit makes it 2^22). The bytes collect in cur (the newest in the
 // low byte) and every 4 row pairs cur is shifted into the result words
 // w0..w7 (big-endian result bytes), so most row ends cost a few VALU ops.
-// K = k << SH (the linear loop keeps k << 9, see below); SH = 0 is k itself.
+// K = k << SH (the linear loop keeps k << 7, see below); SH = 0 is k itself.
 // The tests use K1 = (k + 1) << SH: k ends a row iff (k + 1) & 63 == 0, the
 // row is odd iff (k + 1) & 64 == 0 there, and k & 511 == 511 iff
 // (k + 1) & 511 == 0. So the loop keeps only one copy of its step counter.
@@ -1092,9 +1097,9 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
     uint K1_ = (K) + (1u << (SH));                                               \
     if ((K1_ & (63u << (SH))) == 0u) {                                           \
       uint ahi_ = as_uint2(acc).y, alo_ = as_uint2(acc).x;                       \
-      uint ex_ = (ahi_ >> 20) & 0x7FFu;                                          \
+      uint ex_ = ahi_ >> 20; /* acc >= 0: no sign bit */                         \
       uint m30_ = (((ahi_ & 0xFFFFFu) | 0x100000u) << 2) | (alo_ >> 30);         \
-      uint p_ = ex_ >= 1023u ? m30_ >> (1045u - ex_) : 0u;                       \
+      uint p_ = m30_ >> (1045u - max(ex_, 1014u));                               \
       uint ncur_ = (cur << 8) | ((prev + p_) & 0xFFu);                           \
       bool odd_ = (K1_ & (64u << (SH))) == 0u;                                   \
       cur = odd_ ? ncur_ : cur;                                                  \
@@ -1136,6 +1141,22 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 // HOOHASH_SPEC_H speculative High entries (HQ_SPH(i)). Slots are < 4096.
 #define HQ_SPH(i) (2u * HOOHASH_WG_MAX + (i))
 #define HQ_ENTRIES (2 * HOOHASH_WG_MAX + HOOHASH_SPEC_H)
+
+// Wave priority (AMD s_setprio; scheduling only, nothing elsewhere).
+#if defined(__AMDGCN__) || defined(__AMDGPU__)
+#define HQ_PRIO(p) __builtin_amdgcn_s_setprio(p)
+#else
+#define HQ_PRIO(p)
+#endif
+
+// Hash-word layout in hoohash_nl_queue.hw (see HoohashMatrixMultiplicationWG).
+#if HOOHASH_WG_MAX == 1024
+#define HQ_HW_STRIDE 256u
+#define HQ_HW_LANE(l) (((l) & 255u) | (((l) >> 8) << 11))
+#else
+#define HQ_HW_STRIDE ((uint)HOOHASH_WG_MAX)
+#define HQ_HW_LANE(l) (l)
+#endif
 
 typedef struct {
   // ForComplex inputs in the regions above. The evaluating lane overwrites
@@ -1191,34 +1212,40 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
   const uint lid = (uint)get_local_id(0);
   const uint lsz = (uint)get_local_size(0);
   const uint dlo = ((uint)(nonce & 0xFF) << 22) | lid; // lid < 1024
+  // Hash word i of lane lid is hw0[i * HQ_HW_STRIDE + HQ_HW_LANE(lid)]: at
+  // 1024 items the words are 256 uints (1 KB) apart and lane lid sits at
+  // (lid & 255) + 2048 * (lid >> 8), so the byte offset of word (k >> 3) & 7
+  // is K & 0x1C00 with K = k << 7 (see the linear loop), and the lane part
+  // has no bit in 0x1C00. Lanes of a wave read consecutive words (no bank
+  // conflicts); the 8 x 1024 words still fill the array exactly.
+  __local uint *hw0 = &q->hw[0][0];
+  const uint lw = HQ_HW_LANE(lid);
   for (int i = 0; i < 8; i++) {
     uint x = as_uint(as_uchar4(H[i]).s3210); // byte swap
-    q->hw[i][lid] = ((x >> 4) & 0x0F0F0F0Fu) | ((x & 0x0F0F0F0Fu) << 4);
+    hw0[i * HQ_HW_STRIDE + lw] = ((x >> 4) & 0x0F0F0F0Fu) | ((x & 0x0F0F0F0Fu) << 4);
   }
-  __local const uint *hwl = &q->hw[0][lid];
-  // K form at 1024 items: word (k >> 3) & 7 of this lane is at byte
-  // (K & 0x7000) | (lid << 2) from &q->hw[0][0]; lid << 2 < 4096 has no bit
-  // in 0x7000, so one v_and_or builds the address and the array's constant
-  // LDS offset goes into the ds_read's immediate.
-  const uint lid4 = lid << 2;
+  __local const uint *hwl = hw0 + lw;
+  // One v_and_or builds the address; the array's constant LDS offset goes
+  // into the ds_read's immediate.
+  const uint lid4 = lw << 2;
 // OpenCL masks shift counts to 5 bits: x >> (kk << 2) == x >> (4 * (kk & 7)).
 // On AMD, v_bfe_u32 uses only the low 5 bits of its offset as well, which
 // the compiler does not exploit by itself (it keeps an extra AND).
 #if defined(__AMDGCN__) || defined(__AMDGPU__)
-#define HNIB_KB(KK) __builtin_amdgcn_ubfe(*(__local const uint *)((__local const uchar *)&q->hw[0][0] + (((KK) & 0x7000u) | lid4)), (KK) >> 7, 4u)
-#define HNIB(kk) __builtin_amdgcn_ubfe(hwl[__builtin_amdgcn_ubfe((kk), 3u, 3u) * HOOHASH_WG_MAX], (kk) << 2, 4u)
+#define HNIB_KB(KK) __builtin_amdgcn_ubfe(*(__local const uint *)((__local const uchar *)&q->hw[0][0] + (((KK) & 0x1C00u) | lid4)), (KK) >> 5, 4u)
+#define HNIB(kk) __builtin_amdgcn_ubfe(hwl[__builtin_amdgcn_ubfe((kk), 3u, 3u) * HQ_HW_STRIDE], (kk) << 2, 4u)
 #else
-#define HNIB(kk) ((hwl[(((kk) >> 3) & 7u) * HOOHASH_WG_MAX] >> ((kk) << 2)) & 15u)
-#define HNIB_KB(KK) ((*(__local const uint *)((__local const uchar *)&q->hw[0][0] + (((KK) & 0x7000u) | lid4)) >> ((KK) >> 7)) & 15u)
+#define HNIB(kk) ((hwl[(((kk) >> 3) & 7u) * HQ_HW_STRIDE] >> ((kk) << 2)) & 15u)
+#define HNIB_KB(KK) ((*(__local const uint *)((__local const uchar *)&q->hw[0][0] + (((KK) & 0x1C00u) | lid4)) >> ((KK) >> 5)) & 15u)
 #endif
-// Nibble of step KK >> 9 (K form, see the linear loop).
+// Nibble of step KK >> 7 (K form, see the linear loop).
 #if HOOHASH_WG_MAX == 1024
 #define HNIB_K(KK) HNIB_KB(KK)
 #else
-#define HNIB_K(KK) HNIB((KK) >> 9)
+#define HNIB_K(KK) HNIB((KK) >> 7)
 #endif
 // Nibble of step kk of lane ow (dense pass).
-#define HNIB_OF(ow, kk) ((q->hw[((kk) >> 3) & 7u][ow] >> (((kk) & 7u) << 2)) & 15u)
+#define HNIB_OF(ow, kk) ((hw0[(((kk) >> 3) & 7u) * HQ_HW_STRIDE + HQ_HW_LANE(ow)] >> (((kk) & 7u) << 2)) & 15u)
   for (uint i = lid; i < 16u; i += lsz)
     q->cnt[i >> 3][i & 7u] = 0u;
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -1230,36 +1257,41 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
   uint k = 0;
   uint parity = 0;
   for (;;) {
+    // Linear phase at wave priority 1 (AMD): waves stepping the chain are
+    // issued ahead of the other work-group's queue / eval / apply waves
+    // (harness +0.3%; favouring the eval waves instead lost 5%).
+    HQ_PRIO(1);
     if (k < HOOHASH_STEPS) {
       // The next step's nibble and table entry are loaded one step ahead, so
       // the load latency overlaps a whole step.
       uint nib = HNIB(k);
       double t = mat_tab[16u * k + nib];
-      // The loop runs on K = k << 9, from which every per-step value is one op:
-      // the nibble's bit offset 4 * (k & 7) is the low 5 bits of K >> 7, the
-      // table byte offset 128 * k is K >> 2 and, at 1024 items (hash words
-      // 4096 bytes apart), the LDS byte offset of word (k >> 3) & 7 is K & 0x7000.
+      // The loop runs on K = k << 7, the table byte offset 128 * k, from which
+      // every per-step value is one op: the nibble's bit offset 4 * (k & 7) is
+      // the low 5 bits of K >> 5 and, at 1024 items (hash words 1 KB apart),
+      // the LDS byte offset of word (k >> 3) & 7 is K & 0x1C00.
       // At most nl_batch steps, and none past the last step: one compare per step.
-      uint K = k << 9;
-      const uint Kend = min(K + (nl_batch << 9), HOOHASH_STEPS << 9);
+      uint K = k << 7;
+      const uint Kend = min(K + (nl_batch << 7), HOOHASH_STEPS << 7);
       while (K < Kend) {
         // v == 0 nonlinear steps add exactly +0 (see HoohashMatrixMultiplication).
         if (nl && nib != 0u)
           break;
-        // No clamp at the last step: Kn = 4096 << 9 reads LDS word 0 (in
+        // No clamp at the last step: Kn = 4096 << 7 reads LDS word 0 (in
         // bounds) and the host's padding row after the table; that nib_n / t
         // is never used, since K then reaches Kend and k = 4096 ends the hash.
-        uint Kn = K + 512u;
+        uint Kn = K + 128u;
         uint nib_n = HNIB_K(Kn);
         acc += t;
         t = *(__global const double *)((__global const uchar *)mat_tab +
-                                       ((Kn >> 2) | (nib_n << 3)));
+                                       (Kn | (nib_n << 3)));
         nl = hoohash_nl_needed23(acc);
-        HOOHASH_ADVANCE_WG_S(K, 9)
+        HOOHASH_ADVANCE_WG_S(K, 7)
         nib = nib_n;
       }
-      k = K >> 9;
+      k = K >> 7;
     }
+    HQ_PRIO(0);
     __local uint *c = q->cnt[parity];
     bool need = k < HOOHASH_STEPS && nl;
     // Queue stage, integer work only: a lane that needs the nonlinear step
