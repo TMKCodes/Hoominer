@@ -1,0 +1,25 @@
+diff --git a/algorithms/GPU/OpenCL/Hoohash/Hoohash.cl b/algorithms/GPU/OpenCL/Hoohash/Hoohash.cl
+index 1011cef..278215f 100644
+--- a/algorithms/GPU/OpenCL/Hoohash/Hoohash.cl
++++ b/algorithms/GPU/OpenCL/Hoohash/Hoohash.cl
+@@ -807,14 +807,16 @@ inline bool hoohash_nl_needed(double x) {
+ // - -2 <= e < 4: x < 16 always passes, and indeed m << (e + 2) < 2^58 <
+ //   C << 6 (= 20.48 * 2^54).
+ // - e < -2 (x < 0.25, including +0 and denormals): s = 0, m < 2^53 < C << 6.
+-// s = max(ebits, 1021) + 3 equals e + 2 mod 64 for e >= -2 and 0 below; the
+-// shift uses only the low 6 bits of its count (OpenCL masks it to log2(64)
+-// bits, and v_lshlrev_b64 does the same). x >= 0, so hi >> 20 is ebits.
++// s = sub_sat(ebits, 1021) = max(ebits - 1021, 0) is e + 2 for e >= -2 and
++// 0 below (one v_sub_nc_u32 with clamp; it was max(ebits, 1021) + 3, which
++// is the same mod 64 since 1024 = 0 mod 64); the shift uses only the low 6
++// bits of its count (OpenCL masks it to log2(64) bits, and v_lshlrev_b64 does
++// the same). x >= 0, so hi >> 20 is ebits.
+ // CPU check against the reference TransformFactor(x) <= 0.02: 4.25e6 inputs
+ // (uniform, tiny, +-40 ulps around 1024k + {0, 20, 20.48, 21}), no mismatch.
+ inline bool hoohash_nl_needed23(double x) {
+   uint hi = as_uint2(x).y, lo = as_uint2(x).x;
+-  uint s = max(hi >> 20, 1021u) + 3u;
++  uint s = sub_sat(hi >> 20, 1021u);
+   ulong m = ((ulong)((hi & 0xFFFFFu) | 0x100000u) << 32) | lo;
+   return (m << s) <= (0x147AE147AE147Bul << 6);
+ }

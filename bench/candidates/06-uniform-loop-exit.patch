@@ -1,0 +1,33 @@
+diff --git a/algorithms/GPU/OpenCL/Hoohash/Hoohash.cl b/algorithms/GPU/OpenCL/Hoohash/Hoohash.cl
+index 1011cef..7f15723 100644
+--- a/algorithms/GPU/OpenCL/Hoohash/Hoohash.cl
++++ b/algorithms/GPU/OpenCL/Hoohash/Hoohash.cl
+@@ -1137,6 +1137,14 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
+ #define HQ_SPH(i) (3u * HOOHASH_WG_MAX + (i))
+ #define HQ_ENTRIES (3 * HOOHASH_WG_MAX + HOOHASH_SPEC_H)
+ 
++// A value that is the same in every lane of the wave, marked as such for the
++// AMD compiler (it cannot prove it for a local-memory read).
++#if defined(__AMDGCN__) || defined(__AMDGPU__)
++#define HQ_UNIFORM(x) ((uint)__builtin_amdgcn_readfirstlane(x))
++#else
++#define HQ_UNIFORM(x) (x)
++#endif
++
+ typedef struct {
+   // ForComplex inputs: three buckets of HOOHASH_WG_MAX entries, then the
+   // speculative High entries. The evaluating lane overwrites each entry with
+@@ -1310,9 +1318,12 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
+       }
+     }
+     barrier(CLK_LOCAL_MEM_FENCE);
++    // Every lane reads the same counters (written before the barrier, reset
++    // only after the next one), so readfirstlane gives the same values and
++    // lets the compiler keep the loop exit and eval bounds in scalar registers.
+     uint nM = c[0], nI = c[1], nH = c[2], sM = c[3], sI = c[4];
+     uint sH = min(c[5], (uint)HOOHASH_SPEC_H);
+-    uint nA = c[6];
++    uint nA = HQ_UNIFORM(c[6]);
+     // The other parity's counters were last read before the previous barrier
+     // and are next incremented after the coming one.
+     if (lid == 0u) {

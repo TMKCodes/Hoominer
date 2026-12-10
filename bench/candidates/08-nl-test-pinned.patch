@@ -1,0 +1,35 @@
+diff --git a/algorithms/GPU/OpenCL/Hoohash/Hoohash.cl b/algorithms/GPU/OpenCL/Hoohash/Hoohash.cl
+index 1011cef..dec39ed 100644
+--- a/algorithms/GPU/OpenCL/Hoohash/Hoohash.cl
++++ b/algorithms/GPU/OpenCL/Hoohash/Hoohash.cl
+@@ -819,6 +819,21 @@ inline bool hoohash_nl_needed23(double x) {
+   return (m << s) <= (0x147AE147AE147Bul << 6);
+ }
+ 
++// The same test, with the shifted value computed where it stands: the empty
++// volatile asm cannot be moved into a later block. In the linear loop the
++// compiler otherwise sinks the test below the row-end branch, so the sum
++// before the row reset stays live next to acc and every step pays two v_movs.
++inline bool hoohash_nl_needed23_here(double x) {
++  uint hi = as_uint2(x).y, lo = as_uint2(x).x;
++  uint s = max(hi >> 20, 1021u) + 3u;
++  ulong m = ((ulong)((hi & 0xFFFFFu) | 0x100000u) << 32) | lo;
++  ulong r = m << s;
++#if defined(__AMDGCN__) || defined(__AMDGPU__)
++  __asm__ volatile("" : "+v"(r));
++#endif
++  return r <= (0x147AE147AE147Bul << 6);
++}
++
+ // The reference retries with forComplex * 0.1 while the result is NaN or inf,
+ // and returns complexValue * rounds. That never happens here: every input is
+ // finite (mat <= 1e6, hashMod < 2^32, v <= 15, nonceMod <= 255), every
+@@ -1248,7 +1263,7 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
+         acc += t;
+         t = *(__global const double *)((__global const uchar *)mat_tab +
+                                        ((Kn >> 2) | (nib_n << 3)));
+-        nl = hoohash_nl_needed23(acc);
++        nl = hoohash_nl_needed23_here(acc);
+         HOOHASH_ADVANCE_WG_S(K, 9)
+         nib = nib_n;
+       }
