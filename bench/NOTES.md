@@ -74,6 +74,9 @@ Check this list before trying an idea, so dead ends are not repeated.
 | 45 | Linear-loop nl test (hoohash_nl_needed23) in 6 VALU instead of 9: shift the mantissa by e + 2 instead of e - 4, so the reduction mod 2^58 becomes the natural 64-bit wrap and the compare is against C << 6; s = max(ebits, 1021) + 3 (the shift uses the low 6 bits) also covers e < 4 and x < 0.25, so the separate e < 4 compare and both masks go | 8.58 MH/s, +1.6% (run #44, -n 3: 8.58/8.58/8.62; harness 8.450 -> 8.630, +2.14%, 4 rounds all positive). Pepepow verify passes (5 s screen 8.68) | Proof in the kernel comment (valid for 0 <= x < 2^62); CPU check against TransformFactor(x) <= 0.02 on 4.25e6 inputs incl. +-40 ulps around every 1024k + {0, 20, 20.48, 21} below 2^23: no mismatch. 3 VALU per linear step is ~2% by the cycle model, as measured. Not the 32-bit test of #12: still a full 64-bit compare. |
 | 46 | Linear loop at 1024 items: the hash-word LDS address as ((K & 0x7000) \| lid << 2) from &q->hw[0][0] (lid << 2 < 4096 has no bit in 0x7000): one v_and_or, and the array's constant offset goes into the ds_read immediate (offset:26624), instead of v_and + v_add with a per-lane base | harness 8.631 vs 8.669 (+0.45%, 4 rounds, all positive) - candidate 05 | 1 VALU per linear step as intended (ISA checked), but spills 133 -> 136 (lid << 2 is one more live value). |
 | 47 | Candidate stack on f7af85d: 03 + 04 + 05 (spills 133 -> 136), ablated to 04 + 05 | harness: all three +0.89%, 04 + 05 +0.87%, 04 alone +0.54% (4 rounds each, all rounds positive). 04 + 05: 8.68 MH/s, +1.2% (run #45, --build, -n 3: 8.69/8.68/8.67) - committed. Pepepow verify passes (5 s screen 8.79) | 03 adds nothing on top (dropped, still listed). 04 and 05 each remove one VALU from the linear step; together they clear the +1% stack bar. Host change: the table buffer is 128 bytes longer (zero row), which Pepepow never reads; launches, hash count and nonce coverage are unchanged. |
+| 48 | Lazy row-end fold (next idea "acc copy"): fold the finished row at the start of a row's first step (k & 63 == 0; at k = 0 a no-op since all state is 0; row 63 once after the batch loop) instead of at the end of its last step, so the add writes acc directly. Variants: loop counter K + K1 (20 VALU), loop counter K1 = (k + 1) << 9 (19 VALU, the 2 acc v_mov gone but the table load is issued at the top of the iteration, just before its use), and the load moved before the fold (scalar-base load back, but t = t_n costs 2 v_mov and an s_waitcnt in the same iteration, 21 VALU) | harness -0.84% (K1 variant), -1.16% (load first), 4 rounds each - reverted | The fold branch now sits between the prefetch and the fp64 add, and the nl test depends on the add right away: the 2 v_mov saved are worth less than the exposed latency. Not a candidate (< -0.5%). |
+| 49 | Not built (analysis): integer bucket hint and one counter for the row-end and batch-end tests | - | Hint: x < 2^57, so y / 8 = x * 1.25e-7 reaches 2^34 and the bucket needs frac(y / 8) to ~1/16, i.e. > 40 bits of the product: >= 4 quarter-rate 32-bit multiplies, no cheaper than the one fp64 multiply. One counter: stopping the loop at a row end is #43's shape (-0.53%). |
+| 50 | Candidate stack on 24dd6c8: #48 (K1 variant) + candidate 03 | harness -0.89% (4 rounds); ablated: 03 alone +0.12%; 03 alone benched 8.69 MH/s, +0.2% (run #46, -n 3: 8.70/8.69/8.68) | Stack neutral: nothing committed, 03 stays a candidate. |
 
 ## Where the time goes (after run #27, harness)
 
@@ -93,7 +96,7 @@ Check this list before trying an idea, so dead ends are not repeated.
 
 | # | patch | harness alone | saves |
 |---|-------|---------------|-------|
-| 03 | 03-queue-parallel-spec.patch (exp. 42) | -0.16% (on 79fbf4a); +0.02% on top of 04 + 05 (#47) | latency of the speculative input chain in the queue stage |
+| 03 | 03-queue-parallel-spec.patch (exp. 42) | -0.16% (on 79fbf4a); +0.02% on top of 04 + 05 (#47); +0.12% on 24dd6c8, bench +0.2% (#50) | latency of the speculative input chain in the queue stage |
 
 Committed from the stack (#47, run #45): 04 (no prefetch clamp, exp. 44) and 05 (LDS address via v_and_or, exp. 46).
 
@@ -214,12 +217,9 @@ is gone. Pepepow's ISA is no longer independent of the Hoohash options; the CPU 
 
 - After run #45 (8.68 MH/s), linear step ~19 VALU + 1 fp64 add; each VALU there is still worth ~0.5-0.8%:
   - acc copy: the compiler sinks the nl test below the row-end branch, so the pre-zero sum and acc are both
-    live and every step pays 2 v_mov (ISA after #47). Find a form where the test stays above the branch.
-  - row-end test (v_and 0x7e00 + v_cmp) and Kend compare: both could come from one counter that hits a known
-    value at the row end or the batch end, whichever is first.
-  - queue stage: the bucket hint costs one fp64 multiply per entry (2 with speculation) in every wave. It only
-    picks a bucket (the eval recomputes everything), so an integer approximation would stay exact; it needs to be
-    accurate enough at the large inputs (x up to ~1e17) that it does not mis-bucket.
+    live and every step pays 2 v_mov. A lazy fold removes them but lost (#48): any fix must keep the prefetch
+    a whole iteration ahead and the fp64 add off the branch merge.
+  - Tried or ruled out: one counter for row end + batch end (#43, #49), integer bucket hint (#49).
 - Target: another miner reaches ~10 MH/s on this card, ~1.3x above run #34 (7.58).
 - Profile after #31 (harness, wrong variants): ForComplex math ~23%; the rest is the linear loop (~26 integer
   VALU + one fp64 add per wave-iteration, ~67% lane efficiency) and the queue/barrier/apply stages. The kernel
