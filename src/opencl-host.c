@@ -721,10 +721,10 @@ static int append_build_option(char *buf, size_t size, const char *option)
 }
 
 /* LDS of the Hoohash work-group path (hoohash_nl_queue in Hoohash.cl):
- * double ent[3n + s] + uint hw[8][n] + uchar nb[3n + s] + uint cnt[2][8] with
- * s = (n + 3) / 4, plus a margin for what the compiler adds (AMD reports 64
- * bytes more at n = 1024). */
-#define HOOHASH_LDS_BYTES(n) (59u * (cl_ulong)(n) + 9u * (((cl_ulong)(n) + 3u) / 4u) + 64u + 256u)
+ * double ent[2n + s] + ulong u[n] + uint hw[8][n] + uchar nb[2n + s] +
+ * uint cnt[2][8] with s = (n + 3) / 4, plus a margin for what the compiler
+ * adds (AMD reports 64 bytes more at n = 1024). */
+#define HOOHASH_LDS_BYTES(n) (58u * (cl_ulong)(n) + 9u * (((cl_ulong)(n) + 3u) / 4u) + 64u + 256u)
 
 /*
  * Hoohash kernel settings chosen by the host, added to the build options

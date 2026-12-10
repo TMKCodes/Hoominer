@@ -1037,7 +1037,7 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 // Tunables (all exact for any value in range: they change scheduling and
 // code generation only, never the arithmetic of a hash):
 //   HOOHASH_WG_MAX    1..1024  work items per work-group the LDS queue holds
-//                              (~61.25 * HOOHASH_WG_MAX + 64 bytes of LDS); larger
+//                              (~60.25 * HOOHASH_WG_MAX + 64 bytes of LDS); larger
 //                              work-groups take the per-work-item path.
 //   HOOHASH_WG_LIMIT  1..1024  largest work-group declared to the AMD compiler
 //                              (amdgpu_flat_work_group_size, which sets
@@ -1128,28 +1128,31 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 #error "NL_BATCH_WG must be >= 1"
 #endif
 
-// Speculative High entries a batch can hold (see the queue stage).
+// Speculative High entries a batch can hold (see the dense pass).
 #define HOOHASH_SPEC_H ((HOOHASH_WG_MAX + 3) / 4)
 
-// Entry index of bucket b (Medium, Intermediate, High), position i, and of
-// speculative High entry i (see the queue stage).
-#define HQ_ENT(b, i) ((b) * HOOHASH_WG_MAX + (i))
-#define HQ_SPH(i) (3u * HOOHASH_WG_MAX + (i))
-#define HQ_ENTRIES (3 * HOOHASH_WG_MAX + HOOHASH_SPEC_H)
+// Entry regions: [0, WG_MAX) holds Medium entries from the bottom and
+// Intermediate entries from the top, [WG_MAX, 2 WG_MAX) High entries, then
+// HOOHASH_SPEC_H speculative High entries (HQ_SPH(i)). Slots are < 4096.
+#define HQ_SPH(i) (2u * HOOHASH_WG_MAX + (i))
+#define HQ_ENTRIES (2 * HOOHASH_WG_MAX + HOOHASH_SPEC_H)
 
 typedef struct {
-  // ForComplex inputs: three buckets of HOOHASH_WG_MAX entries, then the
-  // speculative High entries. The evaluating lane overwrites each entry with
-  // ForComplex(input) * v * 1234 (the step's term), and the owner adds it
-  // from the slot it queued in. Each lane's entry fills a bucket from the
-  // bottom; speculative Medium / Intermediate entries fill from the top.
+  // ForComplex inputs in the regions above. The evaluating lane overwrites
+  // each entry with ForComplex(input) * v * 1234 (the step's term), and the
+  // owner adds it from the slot the dense pass chose for it.
   double ent[HQ_ENTRIES];
+  // Queue descriptors in arrival order: hashMod << 32 | nonceMod << 22 |
+  // k << 10 | lid. The dense pass overwrites descriptor j with the slots it
+  // chose: slot | spec slot << 12 | 1 << 31 if there is a speculative entry.
+  ulong u[HOOHASH_WG_MAX];
   // Hash words per lane, nibble-reversed: nibble j of H[i] (from the top) is
   // at bits 4j..4j+3, so step k's nibble is at bit 4 * (k & 7) of word k >> 3.
   uint hw[8][HOOHASH_WG_MAX];
   uchar nb[HQ_ENTRIES]; // each entry's nibble v
-  // Per batch parity: bucket sizes (M, I, H), speculative bucket sizes
-  // (M, I, H; the High count can pass HOOHASH_SPEC_H) and active lanes.
+  // Per batch parity: bucket sizes (M, I, H; speculative M / I entries are
+  // counted with them), speculative High entries (can pass HOOHASH_SPEC_H),
+  // unused, unused, active lanes, queued descriptors.
   uint cnt[2][8];
 } hoohash_nl_queue;
 
@@ -1180,13 +1183,14 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     H[i] = ((uint)hashBytes[i * 4] << 24) | ((uint)hashBytes[i * 4 + 1] << 16) |
            ((uint)hashBytes[i * 4 + 2] << 8) | (uint)hashBytes[i * 4 + 3];
   }
-  double hashMod =
-      (double)(H[0] ^ H[1] ^ H[2] ^ H[3] ^ H[4] ^ H[5] ^ H[6] ^ H[7]);
-  double nonceMod = (nonce & 0xFF);
+  // hashMod and nonceMod as integers: only the dense pass converts them
+  // (exactly, as the reference: u32 -> double).
+  const uint hm = H[0] ^ H[1] ^ H[2] ^ H[3] ^ H[4] ^ H[5] ^ H[6] ^ H[7];
   double multiplier = 1234;
 
   const uint lid = (uint)get_local_id(0);
   const uint lsz = (uint)get_local_size(0);
+  const uint dlo = ((uint)(nonce & 0xFF) << 22) | lid; // lid < 1024
   for (int i = 0; i < 8; i++) {
     uint x = as_uint(as_uchar4(H[i]).s3210); // byte swap
     q->hw[i][lid] = ((x >> 4) & 0x0F0F0F0Fu) | ((x & 0x0F0F0F0Fu) << 4);
@@ -1213,6 +1217,8 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
 #else
 #define HNIB_K(KK) HNIB((KK) >> 9)
 #endif
+// Nibble of step kk of lane ow (dense pass).
+#define HNIB_OF(ow, kk) ((q->hw[((kk) >> 3) & 7u][ow] >> (((kk) & 7u) << 2)) & 15u)
   for (uint i = lid; i < 16u; i += lsz)
     q->cnt[i >> 3][i & 7u] = 0u;
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -1256,90 +1262,98 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     }
     __local uint *c = q->cnt[parity];
     bool need = k < HOOHASH_STEPS && nl;
-    uint slot = 0u;
+    // Queue stage, integer work only: a lane that needs the nonlinear step
+    // appends a descriptor. The entry's fp64 work (the input
+    // mat[k] * hashMod * v + nonceMod and the bucket hint, and the same for a
+    // speculative step) runs in the dense pass, in about nU / 32 waves instead
+    // of in every wave with a waiting lane: a wave32 fp64 op costs the same
+    // however few lanes are active.
+    uint ui = 0u;
+    if (k < HOOHASH_STEPS)
+      atomic_inc(&c[6]);
+    if (need) {
+      ui = atomic_inc(&c[7]);
+      q->u[ui] = ((ulong)hm << 32) | ((k << 10) | dlo);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint nA = c[6], nU = c[7];
+    // The other parity's counters were last read after the previous batch's
+    // second barrier and are next incremented after this batch's third one.
+    if (lid == 0u) {
+      __local uint *c2 = q->cnt[parity ^ 1u];
+      for (uint i = 0; i < 8u; i++)
+        c2[i] = 0u;
+    }
+    if (nA == 0u)
+      break; // uniform: every lane read the same counters
+    // Dense pass: lane j turns descriptor j into its entry, with the
+    // reference's arithmetic (mat[k] * hashMod) * v + nonceMod, and picks its
+    // slot by the bucket hint.
     // Speculation: a ForComplex input does not depend on acc, only on k, v,
     // hashMod and nonceMod. After a High step acc grows by at most
     // 15 * 1234 / sqrt(|arg| + 1), which almost never leaves the nonlinear
     // window, so the next step is nonlinear too (P = 0.94 in a CPU simulation;
-    // 0.02-0.04 after Medium / Intermediate). A lane that queues a High entry
-    // also queues step k + 1's (if its nibble is nonzero) and uses the result
-    // only if the exact test after step k says step k + 1 is nonlinear;
-    // otherwise step k + 1 is a linear step as usual. Simulation: 12% fewer
-    // batches and linear iterations, 1.6% more ForComplex calls.
-    uint slot2 = 0u;
-    bool spec = false;
-    if (k < HOOHASH_STEPS)
-      atomic_inc(&c[6]);
-    if (need) {
-      uint nib = HNIB(k);
+    // 0.02-0.04 after Medium / Intermediate). So after a High entry the lane
+    // also queues step k + 1's entry (if its nibble is nonzero); the owner
+    // uses the result only if the exact test after step k says step k + 1 is
+    // nonlinear, otherwise step k + 1 is a linear step as usual.
+    // Capacity: region [0, WG_MAX) gets one entry per Medium / Intermediate
+    // lane plus at most one speculative entry per High lane, so at most the
+    // work-group size (<= HOOHASH_WG_MAX) and its two ends never meet. High
+    // entries fit their region; speculative High entries past HOOHASH_SPEC_H
+    // are dropped (the step then runs in a later batch, as without speculation).
+    if (lid < nU) {
+      ulong d = q->u[lid];
+      uint ow = (uint)d & 1023u, kk = ((uint)d >> 10) & 4095u;
+      double hashMod = (double)(uint)(d >> 32);
+      double nonceMod = (double)(((uint)d >> 22) & 255u);
+      uint nib = HNIB_OF(ow, kk);
       double v = NIBBLE_VALUE[nib];
-      double matrixScaledByHash = mat[k] * hashMod;
+      double matrixScaledByHash = mat[kk] * hashMod;
       double matrixScaledByHashAndVector = matrixScaledByHash * v;
       double input = matrixScaledByHashAndVector + nonceMod;
       uint b = hoohash_bucket_hint(input);
-      slot = HQ_ENT(b, atomic_inc(&c[b]));
+      uint n = atomic_inc(&c[b]);
+      uint slot = b == 0u ? n : (b == 1u ? HOOHASH_WG_MAX - 1u - n : HOOHASH_WG_MAX + n);
       q->ent[slot] = input;
       q->nb[slot] = (uchar)nib;
-      uint k2 = k + 1u;
+      uint r = slot;
+      uint k2 = kk + 1u;
       if (b == 2u && k2 < HOOHASH_STEPS) {
-        uint nib2 = HNIB(k2);
+        uint nib2 = HNIB_OF(ow, k2);
         if (nib2 != 0u) {
           double v2 = NIBBLE_VALUE[nib2];
           double ms2 = mat[k2] * hashMod;
           double msv2 = ms2 * v2;
           double input2 = msv2 + nonceMod;
           uint b2 = hoohash_bucket_hint(input2);
-          uint n2 = atomic_inc(&c[3u + b2]);
-          // Capacity: only lanes with a High entry speculate, one entry each,
-          // so bucket M holds at most (lanes with an M entry) + (lanes with an
-          // H entry) <= work-group size <= HOOHASH_WG_MAX entries, and so does
-          // I: the top-down entries never reach the bottom-up ones. High has
-          // no such bound, so it uses sph and drops what does not fit.
-          if (b2 < 2u) {
-            slot2 = HQ_ENT(b2, HOOHASH_WG_MAX - 1u - n2);
-            spec = true;
-          } else if (n2 < HOOHASH_SPEC_H) {
-            slot2 = HQ_SPH(n2);
-            spec = true;
-          }
-          if (spec) {
-            q->ent[slot2] = input2;
-            q->nb[slot2] = (uchar)nib2;
+          uint n2 = atomic_inc(&c[b2 == 2u ? 3u : b2]);
+          uint s2 = b2 == 0u ? n2 : (b2 == 1u ? HOOHASH_WG_MAX - 1u - n2 : HQ_SPH(n2));
+          if (b2 < 2u || n2 < HOOHASH_SPEC_H) {
+            q->ent[s2] = input2;
+            q->nb[s2] = (uchar)nib2;
+            r |= (s2 << 12) | 0x80000000u;
           }
         }
       }
+      q->u[lid] = r;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    uint nM = c[0], nI = c[1], nH = c[2], sM = c[3], sI = c[4];
-    uint sH = min(c[5], (uint)HOOHASH_SPEC_H);
-    uint nA = c[6];
-    // The other parity's counters were last read before the previous barrier
-    // and are next incremented after the coming one.
-    if (lid == 0u) {
-      __local uint *c2 = q->cnt[parity ^ 1u];
-      for (uint i = 0; i < 7u; i++)
-        c2[i] = 0u;
-    }
-    if (nA == 0u)
-      break; // uniform: every lane read the same counters
-    // Evaluation order M | spec M | spec I | I | H | spec H: one boundary
-    // between sincos and High, as before.
-    uint e1 = nM, e2 = e1 + sM, e3 = e2 + sI, e4 = e3 + nI, e5 = e4 + nH;
-    uint total = e5 + sH;
+    uint nM = c[0], nI = c[1], nH = c[2];
+    uint sH = min(c[3], (uint)HOOHASH_SPEC_H);
+    // Evaluation order M | I | H | spec H: one boundary between sincos and High.
+    uint e1 = nM, e2 = e1 + nI, e3 = e2 + nH;
+    uint total = e3 + sH;
     for (uint j = lid; j < total; j += lsz) {
       uint p;
       if (j < e1)
-        p = HQ_ENT(0u, j);
+        p = j;
       else if (j < e2)
-        p = HQ_ENT(0u, HOOHASH_WG_MAX - 1u - (j - e1));
+        p = HOOHASH_WG_MAX - 1u - (j - e1);
       else if (j < e3)
-        p = HQ_ENT(1u, HOOHASH_WG_MAX - 1u - (j - e2));
-      else if (j < e4)
-        p = HQ_ENT(1u, j - e3);
-      else if (j < e5)
-        p = HQ_ENT(2u, j - e4);
+        p = HOOHASH_WG_MAX + (j - e2);
       else
-        p = HQ_SPH(j - e5);
+        p = HQ_SPH(j - e3);
       // The step's term, as the reference: (ForComplex(input) * v) * 1234.
       // Done here, in dense waves, instead of by the owner after the barrier.
       double v = NIBBLE_VALUE[q->nb[p]];
@@ -1349,13 +1363,14 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (need) {
-      acc += q->ent[slot];
+      uint r = (uint)q->u[ui];
+      acc += q->ent[r & 0xFFFu];
       nl = hoohash_nl_needed23(acc);
       HOOHASH_ADVANCE_WG()
       // k is now the speculated step (k < HOOHASH_STEPS, nibble nonzero):
       // it is a nonlinear step iff nl.
-      if (spec && nl) {
-        acc += q->ent[slot2];
+      if ((r >> 31) != 0u && nl) {
+        acc += q->ent[(r >> 12) & 0xFFFu];
         nl = hoohash_nl_needed23(acc);
         HOOHASH_ADVANCE_WG()
       }
