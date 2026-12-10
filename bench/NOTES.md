@@ -212,6 +212,14 @@ is gone. Pepepow's ISA is no longer independent of the Hoohash options; the CPU 
 
 ## Ideas not yet tried (most promising first)
 
+- After run #45 (8.68 MH/s), linear step ~19 VALU + 1 fp64 add; each VALU there is still worth ~0.5-0.8%:
+  - acc copy: the compiler sinks the nl test below the row-end branch, so the pre-zero sum and acc are both
+    live and every step pays 2 v_mov (ISA after #47). Find a form where the test stays above the branch.
+  - row-end test (v_and 0x7e00 + v_cmp) and Kend compare: both could come from one counter that hits a known
+    value at the row end or the batch end, whichever is first.
+  - queue stage: the bucket hint costs one fp64 multiply per entry (2 with speculation) in every wave. It only
+    picks a bucket (the eval recomputes everything), so an integer approximation would stay exact; it needs to be
+    accurate enough at the large inputs (x up to ~1e17) that it does not mis-bucket.
 - Target: another miner reaches ~10 MH/s on this card, ~1.3x above run #34 (7.58).
 - Profile after #31 (harness, wrong variants): ForComplex math ~23%; the rest is the linear loop (~26 integer
   VALU + one fp64 add per wave-iteration, ~67% lane efficiency) and the queue/barrier/apply stages. The kernel
