@@ -701,21 +701,56 @@ inline double hoohash_sqrt_plain(double s) {
 
 double HighComplexNonLinear(double x) { return HOOHASH_RSQRT1(x); }
 
+// The reference computes y = x * 1e-6, t1 = y/8 - floor(y/8),
+// t2 = y/4 - floor(y/4), a = 1 + t2, and branches on t1 < 0.33, t1 < 0.66 and
+// t2 < 0.25 / 0.5 / 0.75. Here only y is fp64; t1, t2 and a come from y's bits
+// with integer ops (fp64 runs at 1/16 rate; these were 12 fp64 ops per call).
+// Exact for every finite y >= 0 (x >= 0: all its terms are >= 0):
+// - y = m * 2^(e-52), so y/8 = m * 2^(e-55). For e >= -9 its lowest bit is
+//   >= 2^-64, so P = (m << (e + 9)) mod 2^64 is exactly t1 * 2^64 (bits shifted
+//   out are integer parts; for e + 9 >= 64, y/8 is an integer and P = 0).
+// - 0.33 = C * 2^-54 and 0.66 = D * 2^-53 (53-bit C, D), so t1 < 0.33 is the
+//   exact integer test P < C << 10 = 0x547AE147AE147C00, and t1 < 0.66 is
+//   P < D << 11 = 0xA8F5C28F5C28F800.
+// - y/4 = 2 * (y/8), so Q = (P << 1) mod 2^64 is exactly t2 * 2^64; t2 < k/4
+//   is Q >> 62 < k.
+// - a = RN(1 + Q * 2^-64): the doubles in [1, 2) are 2^-52 apart, so the
+//   fraction is Q >> 12, rounded to nearest even on bit 11 (round) and bits
+//   0-10 (sticky); a carry out of the fraction gives 2.0 (exponent + 1),
+//   which is RN as well.
+// - e < -9 (y < 2^-9): y/8 < 0.33 and y/4 < 0.25 with floor 0, so
+//   t1 < 0.33, t2 < 0.25 and a = 1 + y/4 (y * 0.25 rounds like y / 4.0).
+//   This includes y = 0. Rare, so a branch.
+// - x - a == x + (-a) (IEEE subtraction), so the first two branches share an add.
+// Checked on the CPU against the reference arithmetic on 2e6 inputs: realistic x
+// (mat * hashMod * v + nonceMod), y next to every threshold, rounding ties,
+// tiny y and every exponent.
 double ComplexNonLinear(double x) {
-  double transformFactorOne = (x * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0 -
-                              floor((x * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0);
-  double transformFactorTwo = (x * COMPLEX_TRANSFORM_MULTIPLIER) / 4.0 -
-                              floor((x * COMPLEX_TRANSFORM_MULTIPLIER) / 4.0);
+  double y = x * COMPLEX_TRANSFORM_MULTIPLIER;
+  ulong yb = as_ulong(y);
+  int sh = (int)((yb >> 52) & 0x7FFul) - 1023 + 9;
+  ulong m = (yb & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
+  ulong P = sh < 64 ? m << (uint)sh : 0ul;
+  ulong Q = P << 1;
+  uint q2 = (uint)(Q >> 62);
+  ulong frac = Q >> 12;
+  ulong inc = (Q >> 11) & ((Q & 0x7FFul) != 0ul ? 1ul : frac) & 1ul;
+  double a = as_double(0x3FF0000000000000ul + frac + inc);
+  bool one33 = P < 0x547AE147AE147C00ul;
+  bool one66 = P < 0xA8F5C28F5C28F800ul;
+  if (sh < 0) {
+    a = 1.0 + y * 0.25;
+    q2 = 0u;
+    one33 = true;
+    one66 = true;
+  }
   // Same arithmetic as the reference 3x4 branch tree, but with one call site
   // per nonlinear function: work items that take different argument branches
   // re-converge before the expensive transcendental code.
-  double a = 1 + transformFactorTwo;
   double arg;
-  if (transformFactorTwo < 0.25) {
-    arg = x + a;
-  } else if (transformFactorTwo < 0.5) {
-    arg = x - a;
-  } else if (transformFactorTwo < 0.75) {
+  if (q2 < 2u) {
+    arg = x + as_double(as_ulong(a) | ((ulong)q2 << 63)); // x + a or x - a
+  } else if (q2 == 2u) {
     arg = x * a;
   } else {
     arg = HOOHASH_DIV_XA(x, a);
@@ -724,13 +759,15 @@ double ComplexNonLinear(double x) {
   // with lanes in both runs the expensive argument reduction once, not twice.
   // Exact: OCML sin(x) and sincos(x) run the same reduction and kernels, so
   // they agree bit for bit (checked on 1.7e8 arguments, 0 mismatches).
-  if (transformFactorOne < 0.66) {
+  if (one66) {
     double cos_x;
     double sin_x = sincos(arg, &cos_x);
-    if (transformFactorOne < 0.33) {
+    if (one33) {
       return exp(sin_x + cos_x);
     }
-    if (arg == PI / 2 || arg == 3 * PI / 2) {
+    // arg == PI / 2 || arg == 3 * PI / 2 as an integer compare: equal finite
+    // nonzero doubles have equal bits.
+    if (as_ulong(arg) == as_ulong(PI / 2) || as_ulong(arg) == as_ulong(3 * PI / 2)) {
       return 0; // Avoid singularity
     }
     return sin_x * sin_x;
