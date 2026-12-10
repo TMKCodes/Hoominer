@@ -1026,7 +1026,7 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 // Tunables (all exact for any value in range: they change scheduling and
 // code generation only, never the arithmetic of a hash):
 //   HOOHASH_WG_MAX    1..1024  work items per work-group the LDS queue holds
-//                              (58 * HOOHASH_WG_MAX + 64 bytes of LDS); larger
+//                              (~61.25 * HOOHASH_WG_MAX + 64 bytes of LDS); larger
 //                              work-groups take the per-work-item path.
 //   HOOHASH_WG_LIMIT  1..1024  largest work-group declared to the AMD compiler
 //                              (amdgpu_flat_work_group_size, which sets
@@ -1120,16 +1120,23 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 // Speculative High entries a batch can hold (see the queue stage).
 #define HOOHASH_SPEC_H ((HOOHASH_WG_MAX + 3) / 4)
 
+// Entry index of bucket b (Medium, Intermediate, High), position i, and of
+// speculative High entry i (see the queue stage).
+#define HQ_ENT(b, i) ((b) * HOOHASH_WG_MAX + (i))
+#define HQ_SPH(i) (3u * HOOHASH_WG_MAX + (i))
+#define HQ_ENTRIES (3 * HOOHASH_WG_MAX + HOOHASH_SPEC_H)
+
 typedef struct {
-  // ForComplex inputs per bucket (Medium, Intermediate, High); the evaluating
-  // lane overwrites each entry with its result, and the owner reads it back
+  // ForComplex inputs: three buckets of HOOHASH_WG_MAX entries, then the
+  // speculative High entries. The evaluating lane overwrites each entry with
+  // ForComplex(input) * v * 1234 (the step's term), and the owner adds it
   // from the slot it queued in. Each lane's entry fills a bucket from the
   // bottom; speculative Medium / Intermediate entries fill from the top.
-  double in[3][HOOHASH_WG_MAX];
+  double ent[HQ_ENTRIES];
   // Hash words per lane, nibble-reversed: nibble j of H[i] (from the top) is
   // at bits 4j..4j+3, so step k's nibble is at bit 4 * (k & 7) of word k >> 3.
   uint hw[8][HOOHASH_WG_MAX];
-  double sph[HOOHASH_SPEC_H]; // speculative High entries
+  uchar nb[HQ_ENTRIES]; // each entry's nibble v
   // Per batch parity: bucket sizes (M, I, H), speculative bucket sizes
   // (M, I, H; the High count can pass HOOHASH_SPEC_H) and active lanes.
   uint cnt[2][8];
@@ -1230,8 +1237,7 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     }
     __local uint *c = q->cnt[parity];
     bool need = k < HOOHASH_STEPS && nl;
-    double v = 0.0;
-    __local double *slot = 0;
+    uint slot = 0u;
     // Speculation: a ForComplex input does not depend on acc, only on k, v,
     // hashMod and nonceMod. After a High step acc grows by at most
     // 15 * 1234 / sqrt(|arg| + 1), which almost never leaves the nonlinear
@@ -1241,18 +1247,20 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     // only if the exact test after step k says step k + 1 is nonlinear;
     // otherwise step k + 1 is a linear step as usual. Simulation: 12% fewer
     // batches and linear iterations, 1.6% more ForComplex calls.
-    __local double *slot2 = 0;
+    uint slot2 = 0u;
     bool spec = false;
     if (k < HOOHASH_STEPS)
       atomic_inc(&c[6]);
     if (need) {
-      v = NIBBLE_VALUE[HNIB(k)];
+      uint nib = HNIB(k);
+      double v = NIBBLE_VALUE[nib];
       double matrixScaledByHash = mat[k] * hashMod;
       double matrixScaledByHashAndVector = matrixScaledByHash * v;
       double input = matrixScaledByHashAndVector + nonceMod;
       uint b = hoohash_bucket_hint(input);
-      slot = &q->in[b][atomic_inc(&c[b])];
-      *slot = input;
+      slot = HQ_ENT(b, atomic_inc(&c[b]));
+      q->ent[slot] = input;
+      q->nb[slot] = (uchar)nib;
       uint k2 = k + 1u;
       if (b == 2u && k2 < HOOHASH_STEPS) {
         uint nib2 = HNIB(k2);
@@ -1269,14 +1277,16 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
           // I: the top-down entries never reach the bottom-up ones. High has
           // no such bound, so it uses sph and drops what does not fit.
           if (b2 < 2u) {
-            slot2 = &q->in[b2][HOOHASH_WG_MAX - 1u - n2];
+            slot2 = HQ_ENT(b2, HOOHASH_WG_MAX - 1u - n2);
             spec = true;
           } else if (n2 < HOOHASH_SPEC_H) {
-            slot2 = &q->sph[n2];
+            slot2 = HQ_SPH(n2);
             spec = true;
           }
-          if (spec)
-            *slot2 = input2;
+          if (spec) {
+            q->ent[slot2] = input2;
+            q->nb[slot2] = (uchar)nib2;
+          }
         }
       }
     }
@@ -1298,37 +1308,35 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     uint e1 = nM, e2 = e1 + sM, e3 = e2 + sI, e4 = e3 + nI, e5 = e4 + nH;
     uint total = e5 + sH;
     for (uint j = lid; j < total; j += lsz) {
-      __local double *p;
+      uint p;
       if (j < e1)
-        p = &q->in[0][j];
+        p = HQ_ENT(0u, j);
       else if (j < e2)
-        p = &q->in[0][HOOHASH_WG_MAX - 1u - (j - e1)];
+        p = HQ_ENT(0u, HOOHASH_WG_MAX - 1u - (j - e1));
       else if (j < e3)
-        p = &q->in[1][HOOHASH_WG_MAX - 1u - (j - e2)];
+        p = HQ_ENT(1u, HOOHASH_WG_MAX - 1u - (j - e2));
       else if (j < e4)
-        p = &q->in[1][j - e3];
+        p = HQ_ENT(1u, j - e3);
       else if (j < e5)
-        p = &q->in[2][j - e4];
+        p = HQ_ENT(2u, j - e4);
       else
-        p = &q->sph[j - e5];
-      *p = ForComplex(*p);
+        p = HQ_SPH(j - e5);
+      // The step's term, as the reference: (ForComplex(input) * v) * 1234.
+      // Done here, in dense waves, instead of by the owner after the barrier.
+      double v = NIBBLE_VALUE[q->nb[p]];
+      double transformedInput = ForComplex(q->ent[p]);
+      double scaledByVector = transformedInput * v;
+      q->ent[p] = scaledByVector * multiplier;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (need) {
-      double transformedInput = *slot;
-      double scaledByVector = transformedInput * v;
-      double out = scaledByVector * multiplier;
-      acc += out;
+      acc += q->ent[slot];
       nl = hoohash_nl_needed23(acc);
       HOOHASH_ADVANCE_WG()
       // k is now the speculated step (k < HOOHASH_STEPS, nibble nonzero):
       // it is a nonlinear step iff nl.
       if (spec && nl) {
-        double v2 = NIBBLE_VALUE[HNIB(k)];
-        double transformedInput2 = *slot2;
-        double scaledByVector2 = transformedInput2 * v2;
-        double out2 = scaledByVector2 * multiplier;
-        acc += out2;
+        acc += q->ent[slot2];
         nl = hoohash_nl_needed23(acc);
         HOOHASH_ADVANCE_WG()
       }
