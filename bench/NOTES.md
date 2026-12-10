@@ -57,6 +57,10 @@ Check this list before trying an idea, so dead ends are not repeated.
 | 29 | Queue stage reuses the loop's nibble instead of re-reading it from LDS; lane 0 resets the other parity's counters (was a strided loop that reloads lid from scratch each batch) | harness: both 7.47 vs 7.53 (-0.7%); counter reset alone 7.54 vs 7.52 (+0.3%, noise) - reverted | Keeping nib live past the loop costs a register under the 64-VGPR cap. |
 | 30 | NL_BATCH_WG 14 -> 13 on RDNA (re-sweep after #27: 12 7.46, 13 7.63, 14 7.31-7.53, 15 7.43, 16 7.42; A/B 13 vs 14 +0.6%) | 7.53 MH/s, +0.5% (run #33, -n 3: 7.53/7.51/7.56) | A cheaper linear iteration moves the optimum slightly; marginal. |
 | 31 | Reverted small exact changes stacked (asked for): #21 trunc right shift (now only the per-lane path), #28 nl test without the 63 clamp, #29 lane-0 counter reset; with #29's nibble reuse as well | 7.58 MH/s, +0.6% (run #34, -n 3: 7.63/7.58/7.56); harness +0.15% (7.63 vs 7.61), with the nibble reuse -0.8% | The neutral items do not add up to a real gain: the total is within run-to-run noise. Kept as harmless simplifications; the nibble reuse stays out. |
+| - | Session start: baseline at 87f41bf (after the auto-tuner and Pepepow work) | 7.60 MH/s (run #38, -n 3: 7.60/7.48/7.62); harness 7.62 | Reference for this session. ktime.py already built the 512 KB table (fixed in 4360240). Profile (harness, wrong variants): ForComplex replaced by a constant 14.04, no nonlinear steps at all 27.07 vs 7.62, same spill count, so the eval stage is ~45% of the time, not 23%. Cost probes in the linear loop (inline-asm no-ops): +1 v_add_f64 6.97 (-8.6%), +16 v_add_nc_u32 6.96 (-8.7%), +4 v_add_nc_u32 7.50 (-1.7%): one fp64 op costs as much as 16 integer ops. |
+| 32 | Linear loop on K = k << 9: LDS offset K & 0x7000, nibble offset K >> 7, table byte offset K >> 2, row-end/odd/flush tests on (k + 1) (one counter copy), per-lane end bound Kend = min(K + batch << 9, 4096 << 9) instead of the scalar counter + end test | harness 7.603 vs 7.606 (+0.03%, 4 rounds) - candidate 01 | ISA: 27 -> 23 VALU per step and no scalar loop counter, but no gain: removing integer work from the step does not help, though adding asm no-ops hurts (they also serialise the schedule). Kept as a candidate. |
+| 33 | ComplexNonLinear: t1 / t2 / a = 1 + t2 and the 5 compares from y's bits with integer ops (P = m << (e + 9) is t1 * 2^64 exactly, t2 * 2^64 = P << 1, a = integer RNE round), y < 2^-9 in a rare branch; x - a as x + (-a) so the add/sub branches share one add; PI/2 tests as bit compares | harness 7.615 vs 7.726, 7.620 vs 7.726 (+1.40%, 7 clean rounds all +1.2..1.6%) - candidate 02 | Removes ~13 fp64 ops (2 ldexp, 2 floor, 3 add, 5-7 compares) from every eval wave, in exchange for ~25 integer ops. Just under the 1.5% bench bar. VGPR spills 123 -> 140 (3 reloads per batch in the work-group loop). Exact by the proof in the kernel comment; a CPU model matched the reference on 2e6 inputs (realistic x, y next to every threshold, ties, tiny y). |
+| 34 | x / a and 1 / sqrt(\|arg\| + 1) as the compiler's own rcp/rsq + fma sequences without div_scale x2, div_fixup, the sqrt 2^-767 scaling (compare, 2 ldexp) and the class test (AMD only) | 7.77 MH/s, +2.3% (run #39, -n 3: 7.77/7.77/7.74; harness 7.606 -> 7.733, +1.67%). Pepepow verify passes too (5 s screen 7.48 -> 7.65) | Those steps only handle zero, denormal, huge-ratio and inf operands: per the RDNA ISA definitions they are identities for x in {+0} or [2.3e-4, 2^57), a in [1.75, 2] and s = \|arg\| + 1 in [1, 2^59), so the remaining ops are the same operations on the same values (proof in the kernel). Saves 3 fp64 ops in nearly every eval wave (some lane has t2 >= 0.75) and 7 more in High waves. No register change. |
 
 ## Where the time goes (after run #27, harness)
 
@@ -71,6 +75,13 @@ Check this list before trying an idea, so dead ends are not repeated.
 - Harness-only screens (no bench entry): `#pragma unroll 2` on the linear loop 6.88 vs 6.90 (the compiler did not
   unroll); host table T[k][v] = mat_scaled[k]*v (512 KB global) at 256 items: 5.13 without, 5.39 with a one-step
   prefetch vs 5.28 (+2%, needs a host buffer change; not retested at 1024).
+
+## Candidates (exact, -0.5..+1.5% alone; patches in bench/candidates, stack them before finishing)
+
+| # | patch | harness alone | saves |
+|---|-------|---------------|-------|
+| 01 | `01-k-shift-induction.patch` (exp. 32) | +0.03% | 4 VALU + the scalar counter per linear step; no registers |
+| 02 | `02-cnl-integer-t1-t2.patch` (exp. 33) | +1.40% | ~13 fp64 ops per eval wave; +17 spilled VGPRs (3 reloads per batch) |
 
 ## Tunables and gates (audit for the auto-tuner, after run #35)
 

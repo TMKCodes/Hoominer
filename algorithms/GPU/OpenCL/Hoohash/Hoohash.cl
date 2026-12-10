@@ -649,7 +649,57 @@ double IntermediateComplexNonLinear(double x) {
   return sin(x) * sin(x);
 }
 
-double HighComplexNonLinear(double x) { return 1.0 / sqrt(fabs(x) + 1); }
+// IEEE division and square root without the special-case steps, for operands
+// where those steps are identities (AMD only; elsewhere plain / and sqrt).
+// The compiler lowers fp64 n / d to
+//   ds = div_scale(d, d, n); r = rcp(ds); e = fma(-ds, r, 1); r = fma(r, e, r);
+//   e = fma(-ds, r, 1); r = fma(r, e, r); ns, vcc = div_scale(n, d, n);
+//   q = ns * r; t = fma(-ds, q, ns); q = div_fmas(t, r, q); div_fixup(q, d, n)
+// and sqrt(s) to a scale-by-2^256 test for s < 2^-767, rsq + 2 Newton steps
+// (the fmas below), the inverse scale and a class test that returns s for
+// +0 / +inf. Per the RDNA ISA definitions, div_scale returns its first
+// operand with vcc = 0 unless n or d is 0, d or n / d is denormal, 1 / d is
+// denormal, exp(n) - exp(d) >= 768 or n's biased exponent is <= 53;
+// div_fmas with vcc = 0 is fma; div_fixup returns q for finite nonzero
+// operands whose quotient neither overflows nor underflows. So for the
+// operands below, these sequences are the same operations on the same values
+// as / and sqrt, and give the same bits:
+// - x / a: a = RN(1 + t2) in [1.75, 2] (t2 >= 0.75); x = mat * hashMod * v +
+//   nonceMod is +0 or >= 2.3e-4 (smallest nonzero mat is 1e6 / (2^32 - 1)) and
+//   < 2^57. For x = +0, / gives +0 via div_fixup; here q = +0, t = +0, +0.
+// - 1 / sqrt(|arg| + 1): s = |arg| + 1 is in [1, 2^59), so no sqrt scaling and
+//   no class case; 1 / g has d = g in [1, 2^30) and a normal quotient.
+#if defined(__AMDGCN__) || defined(__AMDGPU__)
+inline double hoohash_div_plain(double n, double d) {
+  double r = __builtin_amdgcn_rcp(d);
+  double e = fma(-d, r, 1.0);
+  r = fma(r, e, r);
+  e = fma(-d, r, 1.0);
+  r = fma(r, e, r);
+  double q = n * r;
+  double t = fma(-d, q, n);
+  return fma(t, r, q);
+}
+inline double hoohash_sqrt_plain(double s) {
+  double y = __builtin_amdgcn_rsq(s);
+  double g = s * y;
+  double h = y * 0.5;
+  double r = fma(-h, g, 0.5);
+  g = fma(g, r, g);
+  h = fma(h, r, h);
+  double d = fma(-g, g, s);
+  g = fma(d, h, g);
+  d = fma(-g, g, s);
+  return fma(d, h, g);
+}
+#define HOOHASH_DIV_XA(n, d) hoohash_div_plain(n, d)
+#define HOOHASH_RSQRT1(x) hoohash_div_plain(1.0, hoohash_sqrt_plain(fabs(x) + 1))
+#else
+#define HOOHASH_DIV_XA(n, d) ((n) / (d))
+#define HOOHASH_RSQRT1(x) (1.0 / sqrt(fabs(x) + 1))
+#endif
+
+double HighComplexNonLinear(double x) { return HOOHASH_RSQRT1(x); }
 
 double ComplexNonLinear(double x) {
   double transformFactorOne = (x * COMPLEX_TRANSFORM_MULTIPLIER) / 8.0 -
@@ -668,7 +718,7 @@ double ComplexNonLinear(double x) {
   } else if (transformFactorTwo < 0.75) {
     arg = x * a;
   } else {
-    arg = x / a;
+    arg = HOOHASH_DIV_XA(x, a);
   }
   // Medium (exp(sin+cos)) and Intermediate (sin^2) share one sincos, so a wave
   // with lanes in both runs the expensive argument reduction once, not twice.
