@@ -799,15 +799,24 @@ inline bool hoohash_nl_needed(double x) {
   return e < 4 || r <= 0x147AE147AE147Bul;
 }
 
-// Same test for 0 <= x < 2^23 (a row sum, see HOOHASH_ADVANCE_WG): e <= 22,
-// so the shift e - 4 needs no clamp to 63.
+// Same test for 0 <= x < 2^62 (used for row sums, < 2^23), in 6 VALU on AMD
+// instead of 9: shift by e + 2 instead of e - 4, so the reduction mod 2^58
+// becomes the natural wrap mod 2^64 and the compare moves to C << 6:
+// - e >= 4: m << (e + 2) mod 2^64 = ((m << (e - 4)) mod 2^58) << 6 (r < 2^58,
+//   so the << 6 neither wraps nor changes the order): r <= C iff that <= C << 6.
+// - -2 <= e < 4: x < 16 always passes, and indeed m << (e + 2) < 2^58 <
+//   C << 6 (= 20.48 * 2^54).
+// - e < -2 (x < 0.25, including +0 and denormals): s = 0, m < 2^53 < C << 6.
+// s = max(ebits, 1021) + 3 equals e + 2 mod 64 for e >= -2 and 0 below; the
+// shift uses only the low 6 bits of its count (OpenCL masks it to log2(64)
+// bits, and v_lshlrev_b64 does the same). x >= 0, so hi >> 20 is ebits.
+// CPU check against the reference TransformFactor(x) <= 0.02: 4.25e6 inputs
+// (uniform, tiny, +-40 ulps around 1024k + {0, 20, 20.48, 21}), no mismatch.
 inline bool hoohash_nl_needed23(double x) {
-  ulong b = as_ulong(x);
-  int e = (int)((b >> 52) & 0x7FFul) - 1023;
-  ulong m = (b & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
-  uint sh = (uint)max(e - 4, 0);
-  ulong r = (m << sh) & 0x3FFFFFFFFFFFFFFul;
-  return e < 4 || r <= 0x147AE147AE147Bul;
+  uint hi = as_uint2(x).y, lo = as_uint2(x).x;
+  uint s = max(hi >> 20, 1021u) + 3u;
+  ulong m = ((ulong)((hi & 0xFFFFFu) | 0x100000u) << 32) | lo;
+  return (m << s) <= (0x147AE147AE147Bul << 6);
 }
 
 // The reference retries with forComplex * 0.1 while the result is NaN or inf,
