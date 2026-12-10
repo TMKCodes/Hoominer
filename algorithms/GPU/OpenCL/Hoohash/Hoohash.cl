@@ -629,6 +629,87 @@ void blake3_hasher_finalize(blake3_hasher *self, uchar *out, size_t out_len) {
   blake3_hasher_finalize_seek(self, 0, out, out_len);
 }
 
+// Lean BLAKE3 for this kernel's fixed-size inputs (one chunk, chunk counter
+// 0): the compression function of blake3_compress_in_place_portable on words
+// held in registers (fully unrolled rounds, no byte buffers or hasher state),
+// which keeps the work item's private state small (the generic hasher's
+// buffers made the compiler spill ~100 VGPRs under the 64-VGPR cap).
+// b3_compress_words(cv, m, len, flags): cv = the first 8 output words of
+// compressing block m (16 little-endian words, zero-padded past len bytes)
+// with chaining value cv, counter 0. For a one-chunk input of n <= 1024
+// bytes, BLAKE3's 32-byte hash is: cv = IV; compress each full 64-byte block
+// but the last (flags CHUNK_START on the first); compress the last block with
+// its length and CHUNK_END | ROOT (plus CHUNK_START if it is the only one);
+// the hash is cv as little-endian bytes (the first 32 bytes of the root XOF
+// output, as blake3_hasher_finalize writes them).
+#define B3_ROTR(x, n) rotate((uint)(x), (uint)(32 - (n)))
+#define B3_G(a, b, c, d, x, y)                                                   \
+  {                                                                              \
+    a = a + b + (x);                                                             \
+    d = B3_ROTR(d ^ a, 16);                                                      \
+    c = c + d;                                                                   \
+    b = B3_ROTR(b ^ c, 12);                                                      \
+    a = a + b + (y);                                                             \
+    d = B3_ROTR(d ^ a, 8);                                                       \
+    c = c + d;                                                                   \
+    b = B3_ROTR(b ^ c, 7);                                                       \
+  }
+
+inline void b3_iv(uint cv[8]) {
+  cv[0] = 0x6A09E667u; cv[1] = 0xBB67AE85u; cv[2] = 0x3C6EF372u; cv[3] = 0xA54FF53Au;
+  cv[4] = 0x510E527Fu; cv[5] = 0x9B05688Cu; cv[6] = 0x1F83D9ABu; cv[7] = 0x5BE0CD19u;
+}
+
+inline void b3_compress_words(uint cv[8], const uint min[16], uint block_len,
+                              uint flags) {
+  uint m[16];
+  for (int i = 0; i < 16; i++)
+    m[i] = min[i];
+  uint s0 = cv[0], s1 = cv[1], s2 = cv[2], s3 = cv[3];
+  uint s4 = cv[4], s5 = cv[5], s6 = cv[6], s7 = cv[7];
+  uint s8 = 0x6A09E667u, s9 = 0xBB67AE85u, s10 = 0x3C6EF372u, s11 = 0xA54FF53Au;
+  uint s12 = 0u, s13 = 0u, s14 = block_len, s15 = flags; // counter 0
+#pragma unroll
+  for (int r = 0; r < 7; r++) {
+    B3_G(s0, s4, s8, s12, m[0], m[1]);
+    B3_G(s1, s5, s9, s13, m[2], m[3]);
+    B3_G(s2, s6, s10, s14, m[4], m[5]);
+    B3_G(s3, s7, s11, s15, m[6], m[7]);
+    B3_G(s0, s5, s10, s15, m[8], m[9]);
+    B3_G(s1, s6, s11, s12, m[10], m[11]);
+    B3_G(s2, s7, s8, s13, m[12], m[13]);
+    B3_G(s3, s4, s9, s14, m[14], m[15]);
+    // Message permutation between rounds: m'[i] = m[P[i]] with
+    // P = {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8}, so round r
+    // uses MSG_SCHEDULE[r] (P applied r times).
+    uint t0 = m[2], t1 = m[6], t2 = m[3], t3 = m[10];
+    uint t4 = m[7], t5 = m[0], t6 = m[4], t7 = m[13];
+    uint t8 = m[1], t9 = m[11], t10 = m[12], t11 = m[5];
+    uint t12 = m[9], t13 = m[14], t14 = m[15], t15 = m[8];
+    m[0] = t0; m[1] = t1; m[2] = t2; m[3] = t3;
+    m[4] = t4; m[5] = t5; m[6] = t6; m[7] = t7;
+    m[8] = t8; m[9] = t9; m[10] = t10; m[11] = t11;
+    m[12] = t12; m[13] = t13; m[14] = t14; m[15] = t15;
+  }
+  cv[0] = s0 ^ s8; cv[1] = s1 ^ s9; cv[2] = s2 ^ s10; cv[3] = s3 ^ s11;
+  cv[4] = s4 ^ s12; cv[5] = s5 ^ s13; cv[6] = s6 ^ s14; cv[7] = s7 ^ s15;
+}
+
+// BLAKE3 of the 32 bytes in (one block), written to out.
+inline void b3_hash32(const uchar in[32], uchar out[32]) {
+  uint m[16], cv[8];
+  for (int i = 0; i < 8; i++)
+    m[i] = (uint)in[4 * i] | ((uint)in[4 * i + 1] << 8) |
+           ((uint)in[4 * i + 2] << 16) | ((uint)in[4 * i + 3] << 24);
+  for (int i = 8; i < 16; i++)
+    m[i] = 0u;
+  b3_iv(cv);
+  b3_compress_words(cv, m, 32u, CHUNK_START | CHUNK_END | ROOT);
+  for (int i = 0; i < 8; i++)
+    for (int j = 0; j < 4; j++)
+      out[4 * i + j] = (uchar)(cv[i] >> (8 * j));
+}
+
 void ConvertBytesToUint32Array(uint *H, uchar *bytes) {
   for (int i = 0; i < 8; i++) {
     H[i] = ((uint)bytes[i * 4] << 24) | ((uint)bytes[i * 4 + 1] << 16) |
@@ -1012,10 +1093,7 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
     result[16 + i] = hashBytes[16 + i] ^ (uchar)(s2 >> (56 - 8 * i));
     result[24 + i] = hashBytes[24 + i] ^ (uchar)(s3 >> (56 - 8 * i));
   }
-  blake3_hasher hasher;
-  blake3_hasher_init(&hasher);
-  blake3_hasher_update(&hasher, result, DOMAIN_HASH_SIZE);
-  blake3_hasher_finalize(&hasher, output, DOMAIN_HASH_SIZE);
+  b3_hash32(result, output);
 }
 
 // Work-group version of the matrix step. The nonlinear step is shared by the
@@ -1417,10 +1495,7 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     result[16 + i] = hashBytes[16 + i] ^ (uchar)(s2 >> (56 - 8 * i));
     result[24 + i] = hashBytes[24 + i] ^ (uchar)(s3 >> (56 - 8 * i));
   }
-  blake3_hasher hasher;
-  blake3_hasher_init(&hasher);
-  blake3_hasher_update(&hasher, result, DOMAIN_HASH_SIZE);
-  blake3_hasher_finalize(&hasher, output, DOMAIN_HASH_SIZE);
+  b3_hash32(result, output);
 }
 
 typedef struct {
@@ -1483,23 +1558,34 @@ __kernel HOOHASH_KERNEL_ATTR void Hoohash_hash(const ulong local_size, const ulo
   ulong nonce = start_nonce + nonceId;
   // printf("Trying nonce %lu\n", nonce);
 
-  // Compute BLAKE3 hash
-  blake3_hasher hasher;
-  blake3_hasher_init(&hasher);
-
-  __private uchar private_previous_header[DOMAIN_HASH_SIZE];
-  for (int i = 0; i < DOMAIN_HASH_SIZE; i++) {
-    private_previous_header[i] = previous_header[i];
-  }
-  blake3_hasher_update(&hasher, private_previous_header, DOMAIN_HASH_SIZE);
+  // First pass: BLAKE3(header (32) || timestamp (8, little-endian) ||
+  // 32 zero bytes || nonce (8, little-endian)), 80 bytes = one chunk of two
+  // blocks: bytes 0..63 (the same for every work item) with CHUNK_START, then
+  // bytes 64..79 (8 zero bytes and the nonce) with CHUNK_END | ROOT.
+  uint b3m[16], b3cv[8];
+  for (int i = 0; i < 8; i++)
+    b3m[i] = (uint)previous_header[4 * i] | ((uint)previous_header[4 * i + 1] << 8) |
+             ((uint)previous_header[4 * i + 2] << 16) |
+             ((uint)previous_header[4 * i + 3] << 24);
   // timestamp_buf holds exactly one long; reading more is out of bounds.
-  __private long private_timestamp = timestamp[0];
-  blake3_hasher_update(&hasher, &private_timestamp, sizeof(long));
-  uchar zeroes[DOMAIN_HASH_SIZE] = {0};
-  blake3_hasher_update(&hasher, zeroes, DOMAIN_HASH_SIZE);
-  blake3_hasher_update(&hasher, &nonce, sizeof(ulong));
+  ulong ts = (ulong)timestamp[0];
+  b3m[8] = (uint)ts;
+  b3m[9] = (uint)(ts >> 32);
+  for (int i = 10; i < 16; i++)
+    b3m[i] = 0u;
+  b3_iv(b3cv);
+  b3_compress_words(b3cv, b3m, 64u, CHUNK_START);
+  b3m[0] = 0u;
+  b3m[1] = 0u;
+  b3m[2] = (uint)nonce;
+  b3m[3] = (uint)(nonce >> 32);
+  for (int i = 4; i < 16; i++)
+    b3m[i] = 0u;
+  b3_compress_words(b3cv, b3m, 16u, CHUNK_END | ROOT);
   uchar first_pass[DOMAIN_HASH_SIZE];
-  blake3_hasher_finalize(&hasher, first_pass, DOMAIN_HASH_SIZE);
+  for (int i = 0; i < 8; i++)
+    for (int j = 0; j < 4; j++)
+      first_pass[4 * i + j] = (uchar)(b3cv[i] >> (8 * j));
 
   uchar final_hash[DOMAIN_HASH_SIZE];
 #if HOOHASH_WG_PATH
