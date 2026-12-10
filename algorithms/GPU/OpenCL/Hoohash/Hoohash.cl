@@ -947,6 +947,8 @@ inline void hoohash_advance(uint *k, double *acc, ulong *prev, ulong *s0,
 // mat_tab: mat_tab[16 * k + v] = (mat[k] * 0.0001) * v for v = 0..15, the
 //          reference's linear term with the same two IEEE roundings,
 //          precomputed on the host once per job (512 KB), read on the hot path.
+//          The host allocates one more row (16 doubles, zero) after it, so the
+//          work-group loop may prefetch "step 4096" without a bound check.
 // batch:   linear steps per round (NL_BATCH, >= 1).
 void HoohashMatrixMultiplication(__global const double *restrict mat,
                                  __global const double *restrict mat_tab,
@@ -1190,15 +1192,20 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     q->hw[i][lid] = ((x >> 4) & 0x0F0F0F0Fu) | ((x & 0x0F0F0F0Fu) << 4);
   }
   __local const uint *hwl = &q->hw[0][lid];
+  // K form at 1024 items: word (k >> 3) & 7 of this lane is at byte
+  // (K & 0x7000) | (lid << 2) from &q->hw[0][0]; lid << 2 < 4096 has no bit
+  // in 0x7000, so one v_and_or builds the address and the array's constant
+  // LDS offset goes into the ds_read's immediate.
+  const uint lid4 = lid << 2;
 // OpenCL masks shift counts to 5 bits: x >> (kk << 2) == x >> (4 * (kk & 7)).
 // On AMD, v_bfe_u32 uses only the low 5 bits of its offset as well, which
 // the compiler does not exploit by itself (it keeps an extra AND).
 #if defined(__AMDGCN__) || defined(__AMDGPU__)
-#define HNIB_KB(KK) __builtin_amdgcn_ubfe(*(__local const uint *)((__local const uchar *)hwl + ((KK) & 0x7000u)), (KK) >> 7, 4u)
+#define HNIB_KB(KK) __builtin_amdgcn_ubfe(*(__local const uint *)((__local const uchar *)&q->hw[0][0] + (((KK) & 0x7000u) | lid4)), (KK) >> 7, 4u)
 #define HNIB(kk) __builtin_amdgcn_ubfe(hwl[__builtin_amdgcn_ubfe((kk), 3u, 3u) * HOOHASH_WG_MAX], (kk) << 2, 4u)
 #else
 #define HNIB(kk) ((hwl[(((kk) >> 3) & 7u) * HOOHASH_WG_MAX] >> ((kk) << 2)) & 15u)
-#define HNIB_KB(KK) ((*(__local const uint *)((__local const uchar *)hwl + ((KK) & 0x7000u)) >> ((KK) >> 7)) & 15u)
+#define HNIB_KB(KK) ((*(__local const uint *)((__local const uchar *)&q->hw[0][0] + (((KK) & 0x7000u) | lid4)) >> ((KK) >> 7)) & 15u)
 #endif
 // Nibble of step KK >> 9 (K form, see the linear loop).
 #if HOOHASH_WG_MAX == 1024
@@ -1233,7 +1240,10 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
         // v == 0 nonlinear steps add exactly +0 (see HoohashMatrixMultiplication).
         if (nl && nib != 0u)
           break;
-        uint Kn = min(K + 512u, (HOOHASH_STEPS - 1u) << 9);
+        // No clamp at the last step: Kn = 4096 << 9 reads LDS word 0 (in
+        // bounds) and the host's padding row after the table; that nib_n / t
+        // is never used, since K then reaches Kend and k = 4096 ends the hash.
+        uint Kn = K + 512u;
         uint nib_n = HNIB_K(Kn);
         acc += t;
         t = *(__global const double *)((__global const uchar *)mat_tab +

@@ -72,6 +72,8 @@ Check this list before trying an idea, so dead ends are not repeated.
 | 43 | Linear loop: at a row end only save the row sum (rs = acc; acc = 0) and fold it into the result bytes (product bits, odd/even select, flush every 8 rows) once after the loop; the loop also stops before the next row's end so a lane passes at most one row end per loop | harness 8.444 vs 8.399 (-0.53%, 4 rounds) - reverted | A wave meets some lane's row end in ~40% of iterations, but the fold was a short divergent branch; the saved row sum and flag are 3 more live registers across the loop (no spill change) and the fold after the loop costs every wave each batch. |
 | 44 | Linear loop: no clamp on the prefetch index (Kn = K + 512 instead of min(K + 512, 4095 << 9)); the host table gets one zero row after it (cache_matrix_scaled 64*64*16 + 16 doubles, buffer size follows sizeof), so the prefetch at the last step reads LDS word 0 and the padding row, values never used. ktime.py pads the same way | harness 8.445 vs 8.491 (+0.54%, 4 rounds, all positive) - candidate 04 | One VALU per linear step, about what the cycle model predicts (~0.8%). Pepepow shares the buffer and only reads indices < 4096 * 16, so the padding is invisible to it; launches and nonce coverage are unchanged. |
 | 45 | Linear-loop nl test (hoohash_nl_needed23) in 6 VALU instead of 9: shift the mantissa by e + 2 instead of e - 4, so the reduction mod 2^58 becomes the natural 64-bit wrap and the compare is against C << 6; s = max(ebits, 1021) + 3 (the shift uses the low 6 bits) also covers e < 4 and x < 0.25, so the separate e < 4 compare and both masks go | 8.58 MH/s, +1.6% (run #44, -n 3: 8.58/8.58/8.62; harness 8.450 -> 8.630, +2.14%, 4 rounds all positive). Pepepow verify passes (5 s screen 8.68) | Proof in the kernel comment (valid for 0 <= x < 2^62); CPU check against TransformFactor(x) <= 0.02 on 4.25e6 inputs incl. +-40 ulps around every 1024k + {0, 20, 20.48, 21} below 2^23: no mismatch. 3 VALU per linear step is ~2% by the cycle model, as measured. Not the 32-bit test of #12: still a full 64-bit compare. |
+| 46 | Linear loop at 1024 items: the hash-word LDS address as ((K & 0x7000) \| lid << 2) from &q->hw[0][0] (lid << 2 < 4096 has no bit in 0x7000): one v_and_or, and the array's constant offset goes into the ds_read immediate (offset:26624), instead of v_and + v_add with a per-lane base | harness 8.631 vs 8.669 (+0.45%, 4 rounds, all positive) - candidate 05 | 1 VALU per linear step as intended (ISA checked), but spills 133 -> 136 (lid << 2 is one more live value). |
+| 47 | Candidate stack on f7af85d: 03 + 04 + 05 (spills 133 -> 136), ablated to 04 + 05 | harness: all three +0.89%, 04 + 05 +0.87%, 04 alone +0.54% (4 rounds each, all rounds positive). 04 + 05: 8.68 MH/s, +1.2% (run #45, --build, -n 3: 8.69/8.68/8.67) - committed. Pepepow verify passes (5 s screen 8.79) | 03 adds nothing on top (dropped, still listed). 04 and 05 each remove one VALU from the linear step; together they clear the +1% stack bar. Host change: the table buffer is 128 bytes longer (zero row), which Pepepow never reads; launches, hash count and nonce coverage are unchanged. |
 
 ## Where the time goes (after run #27, harness)
 
@@ -91,8 +93,9 @@ Check this list before trying an idea, so dead ends are not repeated.
 
 | # | patch | harness alone | saves |
 |---|-------|---------------|-------|
-| 03 | 03-queue-parallel-spec.patch (exp. 42) | -0.16% (on 79fbf4a) | latency of the speculative input chain in the queue stage |
-| 04 | 04-no-prefetch-clamp.patch (exp. 44; kernel + opencl-host.h + ktime.py) | +0.54% (on 79fbf4a) | 1 VALU per linear step |
+| 03 | 03-queue-parallel-spec.patch (exp. 42) | -0.16% (on 79fbf4a); +0.02% on top of 04 + 05 (#47) | latency of the speculative input chain in the queue stage |
+
+Committed from the stack (#47, run #45): 04 (no prefetch clamp, exp. 44) and 05 (LDS address via v_and_or, exp. 46).
 
 ## Tunables and gates (audit for the auto-tuner, after run #35)
 

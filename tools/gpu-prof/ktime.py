@@ -21,6 +21,7 @@ mf = cl.mem_flags
 mat = (rng.integers(0, 2**32, 4096).astype(np.float64) / 4294967295.0 * 1e6)
 # Linear-term table, as the host builds it: tab[16k + v] = (mat[k] * 1e-4) * v.
 ms = ((mat * 0.0001)[:, None] * np.arange(16)[None, :]).ravel()
+ms = np.concatenate([ms, np.zeros(16)])  # host padding row (see opencl-host.h)
 hdr = rng.integers(0, 256, 32).astype(np.uint8)
 ts = np.array([1700000000000], dtype=np.int64)
 tgt = np.zeros(32, np.uint8)

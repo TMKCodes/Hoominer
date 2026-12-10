@@ -76,7 +76,9 @@ struct OpenCLResources
   cl_uchar cache_target[32];
   int cache_target_valid;
   double cache_matrix[64 * 64];
-  double cache_matrix_scaled[64 * 64 * 16]; /* [k][v] = (matrix[k] * 0.0001) * v */
+  /* [k][v] = (matrix[k] * 0.0001) * v, plus one zero row read (never used) by
+   * the Hoohash kernel's prefetch after the last step. */
+  double cache_matrix_scaled[64 * 64 * 16 + 16];
   int cache_matrix_valid;
 };
 
