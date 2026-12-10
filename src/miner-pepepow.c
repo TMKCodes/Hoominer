@@ -322,6 +322,7 @@ void *mining_cpu_thread_pepepow(void *arg)
 
   int reporting_index = 0;
   ReportingDevice *cpu_reporting_device = ctx->hd->devices[reporting_index];
+  set_current_thread_cpu_priority(ctx->config->cpu_priority);
 
   const uint32_t step = (uint32_t)ms->num_cpu_threads;
   uint8_t target[DOMAIN_HASH_SIZE];
@@ -329,6 +330,8 @@ void *mining_cpu_thread_pepepow(void *arg)
   NonceRegion region = {0};
   int have_region = 0;
   uint64_t pos = 0;
+  MiningThrottle throttle;
+  mining_throttle_restart(&throttle);
 
   while (ctx->running)
   {
@@ -394,6 +397,7 @@ void *mining_cpu_thread_pepepow(void *arg)
      * interleave inside the CPU's region. */
     mining_nonce_follow(&region, &have_region, &pos, mining_nonce_region32(ctx, reporting_index),
                         (uint64_t)thread_index);
+    mining_throttle_restart(&throttle);
 
     /* No locks in the hot loop: a new job or difficulty bumps a generation counter. */
     while (ctx->running && ms->job_generation == job_gen)
@@ -420,6 +424,7 @@ void *mining_cpu_thread_pepepow(void *arg)
         cpu_reporting_device->nonces_processed += unflushed;
         pthread_mutex_unlock(&ctx->hd->hashrate_mutex);
         unflushed = 0;
+        mining_throttle_step(ctx, &throttle, ctx->config->cpu_intensity, 50.0);
       }
 
       if (compare_target(result, target, DOMAIN_HASH_SIZE) <= 0)
@@ -638,6 +643,8 @@ void *mining_opencl_thread_pepepow(void *arg)
     return NULL;
   }
   ReportingDevice *opencl_reporting_device = ctx->hd->devices[reporting_index];
+  MiningThrottle throttle;
+  mining_throttle_restart(&throttle);
 
   while (ctx->running)
   {
@@ -694,6 +701,7 @@ void *mining_opencl_thread_pepepow(void *arg)
     /* Continue from the previous position in this device's 32-bit region (the
      * CPU owns slot 0 when enabled, so it never overlaps a GPU). */
     mining_nonce_follow(&region, &have_region, &pos, mining_nonce_region32(ctx, reporting_index), 0);
+    mining_throttle_restart(&throttle);
 
     while (ctx->running && ms->job_generation == job_gen)
     {
@@ -777,6 +785,7 @@ void *mining_opencl_thread_pepepow(void *arg)
       global_work_size = mining_autotune_batch(global_work_size, local_work_size,
                                                (uint64_t)1 << 28, launch_ms,
                                                ctx->config->gpu_batch_ms);
+      mining_throttle_step(ctx, &throttle, ctx->config->gpu_intensity, 0.0);
     }
   }
 

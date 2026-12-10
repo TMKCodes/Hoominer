@@ -6,11 +6,18 @@
 #include <string.h>
 #include <stdbool.h>
 
+#define HOOMINER_VERSION "0.4.1"
+
 #define MAX_STRATUM_URLS 16
 
 #define GPU_AUTOTUNE_OFF 0
 #define GPU_AUTOTUNE_AUTO 1
 #define GPU_AUTOTUNE_FORCE 2
+
+#define CPU_PRIORITY_NORMAL 0
+#define CPU_PRIORITY_BELOW_NORMAL 1
+#define CPU_PRIORITY_LOW 2
+#define CPU_PRIORITY_IDLE 3
 
 struct StratumConfig
 {
@@ -24,8 +31,11 @@ struct HoominerConfig
   struct StratumConfig stratum_urls[MAX_STRATUM_URLS];
   int api_port;
   bool api_enabled;
+  char *api_bind;           // --api-bind: listen address for the API (default: all interfaces)
   int stratum_urls_num;
-  char *username;
+  char *username;           // pool login: --user, plus ".<worker>" when --worker is given
+  char *worker_name;        // --worker
+  char *full_username;      // allocated "<user>.<worker>", owned by the config
   char *password;
   char *algorithm;
   int opencl_optimization_level;
@@ -48,12 +58,20 @@ struct HoominerConfig
   char *opencl_kernel_path; // --opencl-kernel: load the OpenCL kernel source from this file instead of the embedded copy
   int gpu_autotune;         // --gpu-autotune: GPU_AUTOTUNE_OFF / _AUTO (cached) / _FORCE
   char *gpu_tune_file;      // --gpu-tune-file: auto-tuner cache (default: hoominer-tune.json next to the executable)
+  int failback_minutes;     // --failback: return to the first pool after this long on a backup (0 = off)
+  int cpu_priority;         // --cpu-priority: CPU_PRIORITY_* for the CPU mining threads
+  int stats_interval;       // --stats-interval: seconds between console hashrate tables
+  // --cpu-intensity / --gpu-intensity: percent of the time the device mines (1-100).
+  // Changed at run time through the API (POST /intensity), so read them fresh.
+  volatile int cpu_intensity;
+  volatile int gpu_intensity;
   bool debug;
   int selected_gpus[256];
   int selected_gpus_num;
 };
 
 void parse_args(int argc, char **argv, struct HoominerConfig *config);
+int clamp_intensity(int percent);
 struct StratumConfig *get_stratum(struct HoominerConfig *config, int current_index);
 void show_config(char **argv);
 

@@ -123,10 +123,9 @@ static void format_hashrate(char *buf, size_t len, double rate)
  * HASHRATE_WINDOW samples. Rates use the measured elapsed time, so a late
  * wakeup does not inflate the number, and the window smooths out the bursty
  * arrival of GPU batches. device->hashrate (served by the API) is the window
- * average; the table is printed every STATS_PRINT_SECONDS.
+ * average; the table is printed every config->stats_interval seconds.
  */
 #define HASHRATE_WINDOW 10
-#define STATS_PRINT_SECONDS 10
 
 void *hashrate_display_thread(void *arg)
 {
@@ -187,7 +186,8 @@ void *hashrate_display_thread(void *arg)
       hd->devices[i]->hashrate = window_ms > 0 ? sum / (window_ms / 1000.0) : 0.0;
     }
 
-    if (++ticks % STATS_PRINT_SECONDS != 0)
+    const int print_every = ctx->config && ctx->config->stats_interval > 0 ? ctx->config->stats_interval : 10;
+    if (++ticks % print_every != 0)
     {
       pthread_mutex_unlock(&hd->hashrate_mutex);
       continue;

@@ -225,6 +225,53 @@ double mining_now_ms(void)
   return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
+/*
+ * Duty-cycle throttle for --cpu-intensity / --gpu-intensity. After each slice
+ * of work the thread idles so the device works `percent` of the wall time.
+ * Sleep overshoot (Windows timers tick at ~15 ms) is carried over as debt and
+ * taken off the next idle period, so the long-run ratio stays accurate.
+ */
+void mining_throttle_restart(MiningThrottle *t)
+{
+  t->slice_start = mining_now_ms();
+  t->debt_ms = 0.0;
+}
+
+void mining_throttle_step(StratumContext *ctx, MiningThrottle *t, int percent, double min_slice_ms)
+{
+  const double now = mining_now_ms();
+  if (percent >= 100)
+  {
+    t->slice_start = now;
+    t->debt_ms = 0.0;
+    return;
+  }
+  const double busy = now - t->slice_start;
+  if (busy < min_slice_ms)
+    return;
+  if (percent < 1)
+    percent = 1;
+  double want = busy * (100 - percent) / percent + t->debt_ms;
+  if (want > 10000.0)
+    want = 10000.0; // stay responsive to stop requests and new jobs
+  const double idle_start = mining_now_ms();
+  const double until = idle_start + want;
+  while (ctx->running)
+  {
+    const double left = until - mining_now_ms();
+    if (left < 1.0)
+      break;
+    sleep_ms(left > 50.0 ? 50u : (unsigned int)left);
+  }
+  const double end = mining_now_ms();
+  t->debt_ms = want - (end - idle_start);
+  if (t->debt_ms < -200.0)
+    t->debt_ms = -200.0;
+  if (t->debt_ms > 200.0)
+    t->debt_ms = 200.0;
+  t->slice_start = end;
+}
+
 /* Copy the current share target. Returns 0 if the pool has not sent one yet. */
 int mining_snapshot_target(MiningState *ms, uint8_t out[DOMAIN_HASH_SIZE], unsigned int *generation)
 {
@@ -441,6 +488,9 @@ void *mining_cpu_thread(void *arg)
     return NULL;
   }
   ReportingDevice *cpu_reporting_device = ctx->hd->devices[reporting_index];
+  set_current_thread_cpu_priority(ctx->config->cpu_priority);
+  MiningThrottle throttle;
+  mining_throttle_restart(&throttle);
 
   const uint64_t step = (uint64_t)ms->num_cpu_threads;
   uint8_t target[DOMAIN_HASH_SIZE];
@@ -477,6 +527,7 @@ void *mining_cpu_thread(void *arg)
                         (uint64_t)thread_index);
     uint64_t nonces_processed_for_job = 0;
     unsigned int unflushed = 0;
+    mining_throttle_restart(&throttle);
 
     // No locks in the hot loop: a new job or difficulty bumps a generation counter.
     while (ctx->running && ms->job_generation == job_gen)
@@ -492,6 +543,7 @@ void *mining_cpu_thread(void *arg)
       {
         add_nonces_processed(ctx, cpu_reporting_device, unflushed);
         unflushed = 0;
+        mining_throttle_step(ctx, &throttle, ctx->config->cpu_intensity, 50.0);
       }
 
       if (compare_target(result, target, DOMAIN_HASH_SIZE) <= 0)
@@ -547,6 +599,8 @@ void *mining_opencl_thread(void *arg)
   NonceRegion region = {0};
   int have_region = 0;
   uint64_t pos = 0;
+  MiningThrottle throttle;
+  mining_throttle_restart(&throttle);
 
   while (ctx->running)
   {
@@ -572,6 +626,7 @@ void *mining_opencl_thread(void *arg)
     // only a new extranonce restarts it.
     mining_nonce_follow(&region, &have_region, &pos, mining_nonce_region(ctx, reporting_index), 0);
     cl_ulong nonces_processed_for_job = 0;
+    mining_throttle_restart(&throttle);
 
     while (ctx->running && ms->job_generation == job_gen)
     {
@@ -635,6 +690,7 @@ void *mining_opencl_thread(void *arg)
       }
       global_work_size = mining_autotune_batch(global_work_size, local_work_size, GPU_MAX_WORK_ITEMS,
                                                launch_ms, ctx->config->gpu_batch_ms);
+      mining_throttle_step(ctx, &throttle, ctx->config->gpu_intensity, 0.0);
     }
     if (ctx->config->debug == 1)
     {
@@ -695,6 +751,8 @@ void *mining_cuda_thread(void *arg)
   NonceRegion region = {0};
   int have_region = 0;
   uint64_t pos = 0;
+  MiningThrottle throttle;
+  mining_throttle_restart(&throttle);
 
   while (ctx->running)
   {
@@ -719,6 +777,7 @@ void *mining_cuda_thread(void *arg)
     // Continue from this device's previous position (see mining_nonce_follow);
     // only a new extranonce restarts it.
     mining_nonce_follow(&region, &have_region, &pos, mining_nonce_region(ctx, reporting_index), 0);
+    mining_throttle_restart(&throttle);
     uint64_t nonces_processed_for_job = 0;
 
     while (ctx->running && ms->job_generation == job_gen)
@@ -765,6 +824,7 @@ void *mining_cuda_thread(void *arg)
 
       resource->optimal_grid_size = (size_t)mining_autotune_batch(resource->optimal_grid_size, 1, max_grid,
                                                                   launch_ms, ctx->config->gpu_batch_ms);
+      mining_throttle_step(ctx, &throttle, ctx->config->gpu_intensity, 0.0);
     }
 
     if (ctx->config->debug == 1)

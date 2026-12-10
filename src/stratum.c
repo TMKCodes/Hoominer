@@ -43,6 +43,11 @@ StratumContext *init_stratum_context()
   ctx->hd = NULL;
   ctx->running = true;
   ctx->current_stratum_index = 0;
+  ctx->active_pool_index = -1;
+  ctx->pool_connected = 0;
+  ctx->devfee_active = 0;
+  ctx->connected_since = 0;
+  ctx->reconnects = 0;
   ctx->disable_cpu = 0;
   ctx->disable_gpu = 0;
   ctx->recv_thread_created = 0;
@@ -131,6 +136,7 @@ int start_stratum_connection(StratumContext *ctx, HoominerConfig *config, const 
   }
   printf("Opening connection to %s:%d (pool %d of %d)\n", stratumConfig->pool_ip, stratumConfig->pool_port,
          ctx->current_stratum_index % config->stratum_urls_num + 1, config->stratum_urls_num);
+  ctx->active_pool_index = ctx->current_stratum_index % config->stratum_urls_num;
   ctx->current_stratum_index = (ctx->current_stratum_index + 1) % config->stratum_urls_num;
   ctx->use_ssl = stratumConfig->ssl_enabled ? 1 : 0;
   ctx->sockfd = connect_to_stratum_server(stratumConfig->pool_ip, stratumConfig->pool_port);
@@ -237,6 +243,8 @@ int start_stratum_connection(StratumContext *ctx, HoominerConfig *config, const 
     return -1;
   }
 
+  ctx->connected_since = time(NULL);
+  ctx->pool_connected = 1;
   return 0;
 }
 

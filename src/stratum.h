@@ -65,6 +65,12 @@ struct StratumContext
   pthread_mutex_t io_mutex;
   const char *worker;
   int current_stratum_index;
+  // Live connection state for the API.
+  volatile int active_pool_index; // index into config->stratum_urls of the current connection, -1 if none
+  volatile int pool_connected;    // subscribed and authorized
+  volatile int devfee_active;     // current connection mines the developer fee
+  volatile time_t connected_since;
+  volatile int reconnects;        // connections opened after the first one
   int disable_cpu;
   int disable_gpu;
   unsigned int cpu_device_count;

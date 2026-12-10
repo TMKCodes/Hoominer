@@ -166,6 +166,17 @@ int start_mining_threads(StratumContext *ctx, MiningState *ms);
 
 /* Shared helpers for mining threads. */
 double mining_now_ms(void);
+/* Duty-cycle throttle state for --cpu-intensity / --gpu-intensity, one per mining thread. */
+typedef struct
+{
+  double slice_start; /* when the current slice of work began */
+  double debt_ms;     /* idle time still owed (negative: overslept) */
+} MiningThrottle;
+/* Start a fresh slice, e.g. when work resumes after waiting for a job. */
+void mining_throttle_restart(MiningThrottle *t);
+/* Call after work; once at least min_slice_ms of work has built up, idle so the
+ * thread works `percent` of the time. No-op at 100. */
+void mining_throttle_step(StratumContext *ctx, MiningThrottle *t, int percent, double min_slice_ms);
 int mining_snapshot_target(MiningState *ms, uint8_t out[DOMAIN_HASH_SIZE], unsigned int *generation);
 /* A device's private nonce slice: nonces base .. base + size - 1. */
 typedef struct

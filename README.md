@@ -28,9 +28,13 @@ The benchmark runs offline. It checks every GPU's hashes against the CPU referen
 | `--stratum <url> [url ...]` | Pool URLs, tried in order. |
 | `--user <user>` | Stratum username, usually the wallet address. |
 | `--pass <password>` | Stratum password (also `--password`). |
+| `--worker <name>` | Worker name, sent to the pool as `<user>.<name>`. Not used for the developer fee. |
+| `--failback <minutes>` | While mining on a backup pool, go back to the first pool after this many minutes (default 0 = stay on the backup). If the first pool is still down, the miner continues with the backups. |
 | `--algorithm <name>` | `hoohash` (default) or `pepepow`. |
 | `--disable-cpu`, `--disable-gpu`, `--disable-opencl`, `--disable-cuda` | Turn off a backend. |
 | `--cpu-threads <n>` | Number of CPU mining threads (default: all cores). |
+| `--cpu-intensity <percent>`, `--gpu-intensity <percent>` | Mine this share of the time, 1-100 (default 100). After each GPU batch (or about 50 ms of CPU hashing) the device idles for the rest, which lowers power, heat and fan noise; the hashrate drops in proportion. Can be changed while mining, see `POST /intensity` below. |
+| `--cpu-priority <level>` | Scheduling priority of the CPU mining threads: `normal` (default), `below-normal`, `low` or `idle`. Lower levels keep the computer responsive; GPU feeder threads are not affected. |
 | `--list-gpus` | List GPUs with their PCI bus IDs. |
 | `--gpu-ids <id,id,...>` | Mine only on these PCI bus IDs. |
 | `--benchmark [seconds]` | Verify GPUs and measure hashrate offline for the selected `--algorithm`. |
@@ -45,8 +49,11 @@ The benchmark runs offline. It checks every GPU's hashes against the CPU referen
 | `--disable-opencl-cache` | Ask the driver not to cache compiled OpenCL kernels. |
 | `--opencl-reset-interval <s>` | Recreate the OpenCL context every N seconds (default 0 = never). A workaround for unstable drivers. |
 | `--api-port <port>` | HTTP API port (default 8042). |
+| `--api-bind <address>` | IPv4 address the API listens on, e.g. `127.0.0.1` for this computer only (default: all interfaces). |
 | `--api-disabled` | Turn off the HTTP API. |
+| `--stats-interval <s>` | Seconds between console hashrate tables (default 10). |
 | `--debug` | Verbose output and hash self-tests at startup. |
+| `--version` | Print the version and exit. |
 
 ## Behaviour
 
@@ -55,7 +62,7 @@ The benchmark runs offline. It checks every GPU's hashes against the CPU referen
 - **Connection.** When the pool drops or cannot be reached, the miner moves on to the next configured pool. After every pool has failed in a row, it waits 2, 4, 8 … up to 60 seconds between rounds. It never exits on its own.
 - **Developer fee.** 1% of mining time goes to the developer: Hoohash to `hoosat:qzemxtcz54tvjcd5pwvh8d494997k762md4t8q9aw3kxjy4qjtmtsqtdlw3gh`, PEPEPOW to `PQiPkLJF4qe3DEPK71HCvt1D6gQNi24GFf`. After every 198 minutes of mining, the miner reconnects to the same pool with that address for 2 minutes, then switches back. The console shows `Developer fee:` lines when it switches. Shares found during these 2 minutes are counted in the statistics.
 - **GPU auto-tuning.** At the first start on a new GPU model, driver or miner version, each OpenCL GPU spends 1-3 minutes finding its fastest kernel settings for the selected algorithm (work-group size, register cap, linear steps between nonlinear phases) before it starts mining. Every candidate is checked against the CPU reference before it is timed, the winner must beat the defaults by 1% in a second measurement, and it then passes the same verification as `--benchmark`. The result is saved to `hoominer-tune.json`, so later starts only rebuild and quick-check it. Identical GPUs share one tuning run; Hoohash and PEPEPOW are tuned separately. Settings you pass with `--opencl-build-options -D...` are never changed.
-- **Statistics.** Every 10 seconds the console shows per-device hashrate (10-second average), accepted, stale and rejected shares, a total row and uptime.
+- **Statistics.** Every 10 seconds (`--stats-interval`) the console shows per-device hashrate (10-second average), accepted, stale and rejected shares, a total row and uptime.
 
 ## HTTP API
 
@@ -63,8 +70,15 @@ The benchmark runs offline. It checks every GPU's hashes against the CPU referen
 
 - `busid`: devices, `"cpu"` first when CPU mining is enabled.
 - `hash`: hashrate per device in H/s.
-- `shares.accepted`, `shares.rejected`: share counts per device.
+- `shares.accepted`, `shares.rejected`: share counts per device (`rejected` includes stale shares).
+- `shares.stale`, `shares.pool_rejected`: the two parts of `rejected`.
+- `names`: device names, in the same order as `busid`.
+- `total_hashrate`, `algorithm`, `user`: sum of `hash`, mined algorithm, pool login.
+- `pool`: the current connection: `url`, `index` and `count` (position in the `--stratum` list), `connected`, `connected_seconds`, `difficulty`, `devfee` (true while the developer fee is mined) and `reconnects`.
+- `cpu_intensity`, `gpu_intensity`: current intensity in percent.
 - `miner_version`, `uptime`: miner version and uptime in seconds.
+
+`POST http://127.0.0.1:8042/intensity?cpu=50&gpu=75` changes the intensity while mining; either argument can be left out. It is only accepted from the computer the miner runs on. `GET /intensity` returns the current values.
 
 The HiveOS and MMP scripts in `releases/hoominer` and the desktop GUI `hoosat-miner.py` read this endpoint.
 

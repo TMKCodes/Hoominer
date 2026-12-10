@@ -87,3 +87,27 @@ static inline double monotonic_seconds(void)
 static inline void winsock_init_once(void) { (void)0; }
 
 #endif
+
+/*
+ * Lower the scheduling priority of the calling thread so mining yields to
+ * interactive programs. level: 0 normal (no change), 1 below normal, 2 low,
+ * 3 idle (the CPU_PRIORITY_* values in config.h). On Linux the nice value is
+ * per thread, so setpriority(PRIO_PROCESS, 0, ...) only affects this thread.
+ */
+#ifdef _WIN32
+static inline void set_current_thread_cpu_priority(int level)
+{
+    static const int priorities[] = {THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
+                                     THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_IDLE};
+    if (level > 0 && level < 4)
+        SetThreadPriority(GetCurrentThread(), priorities[level]);
+}
+#else
+#include <sys/resource.h>
+static inline void set_current_thread_cpu_priority(int level)
+{
+    static const int nice_values[] = {0, 5, 10, 19};
+    if (level > 0 && level < 4)
+        setpriority(PRIO_PROCESS, 0, nice_values[level]);
+}
+#endif

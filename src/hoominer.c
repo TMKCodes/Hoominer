@@ -101,6 +101,7 @@ static void cleanup_stratum_connection(StratumContext *ctx)
 
   // Ask threads to exit their loops.
   ctx->running = false;
+  ctx->pool_connected = 0;
 
   // Join (do not cancel) so threads can run their own cleanup sections.
   if (ctx->recv_thread_created)
@@ -450,6 +451,8 @@ void cleanup(int sig)
         ctx->config->stratum_urls[i].pool_ip = NULL;
       }
     }
+    free(ctx->config->full_username);
+    ctx->config->full_username = NULL;
     // Free build options if allocated
     if (ctx->config->build_options)
     {
@@ -627,6 +630,9 @@ void initialize_reporting_devices(StratumContext *ctx)
 
 int main(int argc, char **argv)
 {
+  // Unbuffered stdout: when output goes to a pipe (GUI launcher, HiveOS log),
+  // full buffering would hold back log lines and reorder them against stderr.
+  setvbuf(stdout, NULL, _IONBF, 0);
   signal(SIGINT, cleanup);
   signal(SIGTERM, cleanup);
 #ifndef _WIN32
@@ -647,7 +653,7 @@ int main(int argc, char **argv)
     return 1;
   }
   ctx->config = config;
-  ctx->version = "0.4.1";
+  ctx->version = HOOMINER_VERSION;
   printf("Welcome to Hoominer v%s\n", ctx->version);
 
   // Parse arguments
@@ -795,6 +801,8 @@ int main(int argc, char **argv)
   double dev_retry_at = 0.0; // after a failed developer session, wait until this monotonic time
   int user_pool_index = 0;   // pool of the last successful user connection
   bool dev_session = false;
+  bool ever_connected = false;
+  const double failback_seconds = config->failback_minutes * 60.0;
 
   if (devfee_enabled)
     printf("Developer fee: %.0f%% of mining time (%.0f s after every %.0f min of mining) goes to %s\n",
@@ -814,9 +822,14 @@ int main(int argc, char **argv)
     time_t connected_at = time(NULL);
     double mined = 0.0;     // seconds this connection was mining
     bool switching = false; // planned switch between user and developer mining
+    bool failing_back = false; // planned return from a backup pool to the first pool
 
+    ctx->devfee_active = dev_session;
     if (start_stratum_connection(ctx, config, username) == 0)
     {
+      if (ever_connected)
+        ctx->reconnects++;
+      ever_connected = true;
       if (!dev_session)
         user_pool_index = pool_index;
       const double started = monotonic_seconds();
@@ -824,9 +837,17 @@ int main(int argc, char **argv)
       while (ctx->running)
       {
         sleep_ms(100); // Check running status periodically
+        mined = monotonic_seconds() - started;
+        if (!dev_session && pool_index != 0 && failback_seconds > 0 && mined >= failback_seconds)
+        {
+          printf("Failback: mined %.0f minutes on backup pool %d, trying the first pool again.\n",
+                 mined / 60.0, pool_index + 1);
+          failing_back = true;
+          ctx->running = false;
+          break;
+        }
         if (!devfee_enabled)
           continue;
-        mined = monotonic_seconds() - started;
         bool switch_now = dev_session
                               ? mined >= dev_target
                               : devfee_owed_seconds(user_seconds + mined, dev_seconds) >= DEVFEE_SESSION_SECONDS &&
@@ -838,7 +859,7 @@ int main(int argc, char **argv)
         }
       }
       mined = monotonic_seconds() - started;
-      if (!switching)
+      if (!switching && !failing_back)
         printf("Disconnected from stratum server.\n");
     }
     cleanup_stratum_connection(ctx);
@@ -862,6 +883,15 @@ int main(int argc, char **argv)
     }
 
     user_seconds += mined;
+    if (failing_back)
+    {
+      // Not a failure: go straight to the first pool. If it is still down the
+      // normal rotation brings us back to the backups.
+      ctx->current_stratum_index = 0;
+      failed_attempts = 0;
+      reconnect_delay_ms = RECONNECT_MIN_DELAY_MS;
+      continue;
+    }
     if (switching)
     {
       printf("Developer fee: mining %.0f s for the developer (%.0f%%).\n",

@@ -1,5 +1,24 @@
 #include "config.h"
 
+int clamp_intensity(int percent)
+{
+  return percent < 1 ? 1 : percent > 100 ? 100 : percent;
+}
+
+static int parse_cpu_priority(const char *value)
+{
+  if (!strcmp(value, "normal") || !strcmp(value, "0"))
+    return CPU_PRIORITY_NORMAL;
+  if (!strcmp(value, "below-normal") || !strcmp(value, "1"))
+    return CPU_PRIORITY_BELOW_NORMAL;
+  if (!strcmp(value, "low") || !strcmp(value, "2"))
+    return CPU_PRIORITY_LOW;
+  if (!strcmp(value, "idle") || !strcmp(value, "3"))
+    return CPU_PRIORITY_IDLE;
+  fprintf(stderr, "--cpu-priority: expected normal, below-normal, low or idle, got '%s'\n", value);
+  exit(1);
+}
+
 void parse_args(int argc, char **argv, struct HoominerConfig *config)
 {
   // Validate input parameters
@@ -33,6 +52,14 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
   config->stratum_urls_num = 0;
   config->api_port = 8042;
   config->api_enabled = true;
+  config->api_bind = NULL;
+  config->worker_name = NULL;
+  config->full_username = NULL;
+  config->failback_minutes = 0;
+  config->cpu_priority = CPU_PRIORITY_NORMAL;
+  config->stats_interval = 10;
+  config->cpu_intensity = 100;
+  config->gpu_intensity = 100;
   bool gpus_selected = false;
 
   for (int i = 1; i < argc; i++)
@@ -105,6 +132,25 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
       config->api_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--api-disabled"))
       config->api_enabled = false;
+    else if (!strcmp(argv[i], "--api-bind") && i + 1 < argc)
+      config->api_bind = argv[++i];
+    else if (!strcmp(argv[i], "--worker") && i + 1 < argc)
+      config->worker_name = argv[++i];
+    else if (!strcmp(argv[i], "--failback") && i + 1 < argc)
+      config->failback_minutes = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--cpu-priority") && i + 1 < argc)
+      config->cpu_priority = parse_cpu_priority(argv[++i]);
+    else if (!strcmp(argv[i], "--stats-interval") && i + 1 < argc)
+      config->stats_interval = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--cpu-intensity") && i + 1 < argc)
+      config->cpu_intensity = clamp_intensity(atoi(argv[++i]));
+    else if (!strcmp(argv[i], "--gpu-intensity") && i + 1 < argc)
+      config->gpu_intensity = clamp_intensity(atoi(argv[++i]));
+    else if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-V"))
+    {
+      printf("Hoominer v%s\n", HOOMINER_VERSION);
+      exit(0);
+    }
     else if (!strcmp(argv[i], "--opencl-build-options") && i + 1 < argc)
     {
       config->build_options = strdup(argv[++i]);
@@ -199,6 +245,28 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
       exit(0);
     }
   }
+  if (config->failback_minutes < 0)
+    config->failback_minutes = 0;
+  if (config->stats_interval < 1)
+    config->stats_interval = 1;
+  if (config->api_port < 1 || config->api_port > 65535)
+  {
+    fprintf(stderr, "--api-port must be between 1 and 65535\n");
+    exit(1);
+  }
+  // Pools that track workers read them from "<wallet>.<worker>".
+  if (config->worker_name && config->worker_name[0] && config->username)
+  {
+    size_t len = strlen(config->username) + strlen(config->worker_name) + 2;
+    config->full_username = malloc(len);
+    if (!config->full_username)
+    {
+      fprintf(stderr, "Memory allocation failed\n");
+      exit(1);
+    }
+    snprintf(config->full_username, len, "%s.%s", config->username, config->worker_name);
+    config->username = config->full_username;
+  }
   if (gpus_selected == true)
   {
     config->selected_gpus_num = 0;
@@ -240,10 +308,16 @@ void show_config(char **argv)
   printf("--disable-opencl-cache\t\tDisable OpenCL driver kernel cache (best-effort).\n");
   printf("--opencl-reset-interval <seconds>\tReset OpenCL context and recompile kernel every N seconds (default 0 = never).\n");
   printf("--disable-cuda\t\t\t\tDisable CUDA mining.\n");
+  printf("--worker <name>\t\t\t\tWorker name, sent to the pool as <user>.<name>.\n");
+  printf("--failback <minutes>\t\t\tWhile mining on a backup pool, try the first pool again after this many minutes (default 0 = stay).\n");
+  printf("--stats-interval <seconds>\t\tHow often the hashrate table is printed (default 10).\n");
   printf("--debug\t\t\t\t\tMore information displayed.\n");
+  printf("--version\t\t\t\tPrint the version and exit.\n");
   printf("\nDeveloper fee: 1%% of mining time (2 minutes after every 198 minutes) is mined to the developer address on the same pool.\n");
   printf("\nCPU parameters: \n");
   printf("--cpu-threads <thread-count>\t\tSelect how many CPU threads to create.\n");
+  printf("--cpu-priority <level>\t\tPriority of the CPU mining threads: normal (default), below-normal, low or idle. Lower keeps the PC responsive.\n");
+  printf("--cpu-intensity <percent>\t\tMine on the CPU this share of the time, 1-100 (default 100). Can be changed while running: POST /intensity?cpu=N on the API.\n");
   printf("\nGPU parameters: \n");
   printf("--list-gpus\t\t\t\tList gpu bus id's.\n");
   printf("--benchmark [seconds]\t\t\tCheck each GPU against the CPU reference and measure hashrate offline (default 20 s per device, hoohash only).\n");
@@ -256,7 +330,9 @@ void show_config(char **argv)
   printf("--opencl-o <level>\t\t\tSelect OpenCL compile time optimization level.\n");
   printf("--gpu-work-multiplier <level>\t\tMultiplier for the initial GPU batch size (OpenCL global work size / CUDA grid size).\n");
   printf("--gpu-batch-ms <ms>\t\t\tAuto-tune GPU batch size so one kernel launch takes about this long (default 50, 0 = off).\n");
+  printf("--gpu-intensity <percent>\t\tKeep the GPUs busy this share of the time, 1-100 (default 100); the rest they idle, which lowers power and heat. Can be changed while running: POST /intensity?gpu=N on the API.\n");
   printf("\nAPI parameters: \n");
   printf("--api-port <port>\t\t\tSelect port for API.\n");
+  printf("--api-bind <address>\t\t\tListen address for the API, e.g. 127.0.0.1 for this computer only (default: all interfaces).\n");
   printf("--api-disabled\t\t\t\tDisable API.\n");
 }
