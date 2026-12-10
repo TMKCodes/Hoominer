@@ -1687,7 +1687,7 @@ int run_hoohash_benchmark(StratumContext *ctx, int seconds, const char *json_pat
 #define TUNE_LAUNCH_MS 40.0
 #define TUNE_MIN_GAIN 0.01
 #define TUNE_QUICK_SINGLE 32
-#define TUNE_LDS_BYTES(n) (56u * (cl_ulong)(n) + 32u + 256u) /* hoohash_nl_queue + compiler margin, as the host */
+#define TUNE_LDS_BYTES(n) (56u * (cl_ulong)(n) + 8u * (((cl_ulong)(n) + 3u) / 4u) + 64u + 256u) /* hoohash_nl_queue + compiler margin, as the host */
 
 typedef struct
 {

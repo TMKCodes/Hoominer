@@ -989,7 +989,7 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 // Tunables (all exact for any value in range: they change scheduling and
 // code generation only, never the arithmetic of a hash):
 //   HOOHASH_WG_MAX    1..1024  work items per work-group the LDS queue holds
-//                              (56 * HOOHASH_WG_MAX + 32 bytes of LDS); larger
+//                              (58 * HOOHASH_WG_MAX + 64 bytes of LDS); larger
 //                              work-groups take the per-work-item path.
 //   HOOHASH_WG_LIMIT  1..1024  largest work-group declared to the AMD compiler
 //                              (amdgpu_flat_work_group_size, which sets
@@ -1056,15 +1056,37 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 #error "NL_BATCH_WG must be >= 1"
 #endif
 
+// Speculative High entries a batch can hold (see the queue stage).
+#define HOOHASH_SPEC_H ((HOOHASH_WG_MAX + 3) / 4)
+
 typedef struct {
-  // ForComplex inputs per bucket; the evaluating lane overwrites each entry
-  // with its result, and the owner reads it back from the slot it queued in.
+  // ForComplex inputs per bucket (Medium, Intermediate, High); the evaluating
+  // lane overwrites each entry with its result, and the owner reads it back
+  // from the slot it queued in. Each lane's entry fills a bucket from the
+  // bottom; speculative Medium / Intermediate entries fill from the top.
   double in[3][HOOHASH_WG_MAX];
   // Hash words per lane, nibble-reversed: nibble j of H[i] (from the top) is
   // at bits 4j..4j+3, so step k's nibble is at bit 4 * (k & 7) of word k >> 3.
   uint hw[8][HOOHASH_WG_MAX];
-  uint cnt[2][4]; // per batch parity: bucket sizes and active lanes
+  double sph[HOOHASH_SPEC_H]; // speculative High entries
+  // Per batch parity: bucket sizes (M, I, H), speculative bucket sizes
+  // (M, I, H; the High count can pass HOOHASH_SPEC_H) and active lanes.
+  uint cnt[2][8];
 } hoohash_nl_queue;
+
+// Bucket hint: about transformFactorOne = frac(input * 1e-6 / 8), from one
+// fp64 mul and the fraction bits (integer ops). It only decides which lane
+// evaluates the entry (ForComplex recomputes everything exactly), so a rare
+// off-by-one-bucket near 0.33 / 0.66 costs time, never a wrong hash.
+// y = m * 2^(e-52); its fraction is the low 52 bits of m << e.
+inline uint hoohash_bucket_hint(double input) {
+  ulong yb = as_ulong(input * (COMPLEX_TRANSFORM_MULTIPLIER / 8.0));
+  int e = (int)((yb >> 52) & 0x7FFul) - 1023;
+  ulong m = (yb & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
+  uint f = (uint)(((m << (uint)clamp(e, 0, 63)) & 0xFFFFFFFFFFFFFul) >> 20);
+  f = e < 0 ? 0u : f; // y < 1: hint only
+  return f < 0x547AE147u ? 0u : (f < 0xA8F5C28Fu ? 1u : 2u); // 0.33, 0.66 * 2^32
+}
 
 // Every work item of the work-group must call this (it has barriers).
 // nl_batch: linear steps between nonlinear phases (>= 1, uniform).
@@ -1099,8 +1121,8 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
 #else
 #define HNIB(kk) ((hwl[(((kk) >> 3) & 7u) * HOOHASH_WG_MAX] >> ((kk) << 2)) & 15u)
 #endif
-  for (uint i = lid; i < 8u; i += lsz)
-    q->cnt[i >> 2][i & 3u] = 0u;
+  for (uint i = lid; i < 16u; i += lsz)
+    q->cnt[i >> 3][i & 7u] = 0u;
   barrier(CLK_LOCAL_MEM_FENCE);
 
   uint w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
@@ -1132,48 +1154,86 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
     bool need = k < HOOHASH_STEPS && nl;
     double v = 0.0;
     __local double *slot = 0;
+    // Speculation: a ForComplex input does not depend on acc, only on k, v,
+    // hashMod and nonceMod. After a High step acc grows by at most
+    // 15 * 1234 / sqrt(|arg| + 1), which almost never leaves the nonlinear
+    // window, so the next step is nonlinear too (P = 0.94 in a CPU simulation;
+    // 0.02-0.04 after Medium / Intermediate). A lane that queues a High entry
+    // also queues step k + 1's (if its nibble is nonzero) and uses the result
+    // only if the exact test after step k says step k + 1 is nonlinear;
+    // otherwise step k + 1 is a linear step as usual. Simulation: 12% fewer
+    // batches and linear iterations, 1.6% more ForComplex calls.
+    __local double *slot2 = 0;
+    bool spec = false;
     if (k < HOOHASH_STEPS)
-      atomic_inc(&c[3]);
+      atomic_inc(&c[6]);
     if (need) {
       v = NIBBLE_VALUE[HNIB(k)];
       double matrixScaledByHash = mat[k] * hashMod;
       double matrixScaledByHashAndVector = matrixScaledByHash * v;
       double input = matrixScaledByHashAndVector + nonceMod;
-      // Bucket hint: about transformFactorOne = frac(input * 1e-6 / 8), from
-      // one fp64 mul and the fraction bits (integer ops). It only decides which
-      // lane evaluates the entry (ForComplex recomputes everything exactly), so
-      // a rare off-by-one-bucket near 0.33 / 0.66 costs time, never a wrong
-      // hash. y = m * 2^(e-52); its fraction is the low 52 bits of m << e.
-      uint b;
-      {
-        ulong yb = as_ulong(input * (COMPLEX_TRANSFORM_MULTIPLIER / 8.0));
-        int e = (int)((yb >> 52) & 0x7FFul) - 1023;
-        ulong m = (yb & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
-        uint f = (uint)(((m << (uint)clamp(e, 0, 63)) & 0xFFFFFFFFFFFFFul) >> 20);
-        f = e < 0 ? 0u : f; // y < 1: hint only
-        b = f < 0x547AE147u ? 0u : (f < 0xA8F5C28Fu ? 1u : 2u); // 0.33, 0.66 * 2^32
-      }
+      uint b = hoohash_bucket_hint(input);
       slot = &q->in[b][atomic_inc(&c[b])];
       *slot = input;
+      uint k2 = k + 1u;
+      if (b == 2u && k2 < HOOHASH_STEPS) {
+        uint nib2 = HNIB(k2);
+        if (nib2 != 0u) {
+          double v2 = NIBBLE_VALUE[nib2];
+          double ms2 = mat[k2] * hashMod;
+          double msv2 = ms2 * v2;
+          double input2 = msv2 + nonceMod;
+          uint b2 = hoohash_bucket_hint(input2);
+          uint n2 = atomic_inc(&c[3u + b2]);
+          // Capacity: only lanes with a High entry speculate, one entry each,
+          // so bucket M holds at most (lanes with an M entry) + (lanes with an
+          // H entry) <= work-group size <= HOOHASH_WG_MAX entries, and so does
+          // I: the top-down entries never reach the bottom-up ones. High has
+          // no such bound, so it uses sph and drops what does not fit.
+          if (b2 < 2u) {
+            slot2 = &q->in[b2][HOOHASH_WG_MAX - 1u - n2];
+            spec = true;
+          } else if (n2 < HOOHASH_SPEC_H) {
+            slot2 = &q->sph[n2];
+            spec = true;
+          }
+          if (spec)
+            *slot2 = input2;
+        }
+      }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    uint nM = c[0], nI = c[1], nH = c[2], nA = c[3];
+    uint nM = c[0], nI = c[1], nH = c[2], sM = c[3], sI = c[4];
+    uint sH = min(c[5], (uint)HOOHASH_SPEC_H);
+    uint nA = c[6];
     // The other parity's counters were last read before the previous barrier
     // and are next incremented after the coming one.
     if (lid == 0u) {
       __local uint *c2 = q->cnt[parity ^ 1u];
-      c2[0] = 0u;
-      c2[1] = 0u;
-      c2[2] = 0u;
-      c2[3] = 0u;
+      for (uint i = 0; i < 7u; i++)
+        c2[i] = 0u;
     }
     if (nA == 0u)
       break; // uniform: every lane read the same counters
-    uint total = nM + nI + nH;
+    // Evaluation order M | spec M | spec I | I | H | spec H: one boundary
+    // between sincos and High, as before.
+    uint e1 = nM, e2 = e1 + sM, e3 = e2 + sI, e4 = e3 + nI, e5 = e4 + nH;
+    uint total = e5 + sH;
     for (uint j = lid; j < total; j += lsz) {
-      uint b = j < nM ? 0u : (j < nM + nI ? 1u : 2u);
-      uint idx = j - (b == 0u ? 0u : (b == 1u ? nM : nM + nI));
-      q->in[b][idx] = ForComplex(q->in[b][idx]);
+      __local double *p;
+      if (j < e1)
+        p = &q->in[0][j];
+      else if (j < e2)
+        p = &q->in[0][HOOHASH_WG_MAX - 1u - (j - e1)];
+      else if (j < e3)
+        p = &q->in[1][HOOHASH_WG_MAX - 1u - (j - e2)];
+      else if (j < e4)
+        p = &q->in[1][j - e3];
+      else if (j < e5)
+        p = &q->in[2][j - e4];
+      else
+        p = &q->sph[j - e5];
+      *p = ForComplex(*p);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (need) {
@@ -1183,6 +1243,17 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
       acc += out;
       nl = hoohash_nl_needed23(acc);
       HOOHASH_ADVANCE_WG()
+      // k is now the speculated step (k < HOOHASH_STEPS, nibble nonzero):
+      // it is a nonlinear step iff nl.
+      if (spec && nl) {
+        double v2 = NIBBLE_VALUE[HNIB(k)];
+        double transformedInput2 = *slot2;
+        double scaledByVector2 = transformedInput2 * v2;
+        double out2 = scaledByVector2 * multiplier;
+        acc += out2;
+        nl = hoohash_nl_needed23(acc);
+        HOOHASH_ADVANCE_WG()
+      }
     }
     parity ^= 1u;
   }
