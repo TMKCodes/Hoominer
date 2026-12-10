@@ -107,6 +107,7 @@ python tools/bench.py --best                         # put the fastest verified 
 
 - **Windows:** run `windows-clean-build.bat`. It needs Visual Studio 2022, vcpkg and the CUDA toolkit.
 - **Linux:** run `linux-clean-build.sh`.
+- **Windows release:** run `powershell -ExecutionPolicy Bypass -File windows-package.ps1 -Build`. It writes `releases/hoominer-<version>-windows.zip` and its `.sha1sum` and `.sha256sum` files. The zip holds the miner and its DLLs, the VC++ runtime, the CUDA kernels and the GUI as `hoominer-gui.exe`. The script also needs Python, because it builds the GUI with PyInstaller.
 - **CUDA kernels:** run `algorithms/GPU/CUDA/compile.sh`. It writes the cubins and the PTX fallback to `releases/hoominer/cubins`.
 
 The OpenCL kernel `algorithms/GPU/OpenCL/Hoohash/Hoohash.cl` is embedded into the binary as `src/hoohash_cl_data.inc` (`xxd -i`). Regenerate it after editing the kernel. `linux-clean-build.sh` does this automatically; on Windows run `xxd -i Hoohash.cl > ../../../../src/hoohash_cl_data.inc` from the kernel's folder (Git Bash has `xxd`). Then run `--benchmark` to confirm the GPU hashes still match the CPU reference.
