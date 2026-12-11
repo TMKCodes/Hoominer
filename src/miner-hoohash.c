@@ -7,6 +7,7 @@
 #endif
 #include "platform_compat.h"
 #include "hoohash_cl.h"
+#include "hoohash_v2.h"
 #include "miner-pepepow.h"
 
 #ifdef _WIN32
@@ -498,6 +499,8 @@ void *mining_cpu_thread(void *arg)
   NonceRegion region = {0};
   int have_region = 0;
   uint64_t pos = 0;
+  void (*const pow_fn)(State *, uint8_t *) =
+      algorithm_is_hoohash_v2(ctx->config->algorithm) ? CalculateProofOfWorkValueV2 : CalculateProofOfWorkValue;
 
   while (ctx->running)
   {
@@ -537,7 +540,7 @@ void *mining_cpu_thread(void *arg)
 
       state.Nonce = region.base + pos;
       uint8_t result[DOMAIN_HASH_SIZE];
-      CalculateProofOfWorkValue(&state, result);
+      pow_fn(&state, result);
       nonces_processed_for_job++;
       if (++unflushed >= CPU_HASHRATE_FLUSH)
       {
@@ -634,7 +637,8 @@ void *mining_opencl_thread(void *arg)
       {
         const char *required_extensions[] = {"cl_khr_fp64"};
         printf("Resetting OpenCL device %d (interval %d s)\n", thread_index, ctx->config->opencl_reset_interval);
-        cl_int reset_err = opencl_reinit_device(ctx, resource, hoohash_cl_source, hoohash_cl_source_len, "Hoohash_hash", required_extensions, 1);
+        cl_int reset_err = opencl_reinit_device(ctx, resource, hoohash_cl_source, hoohash_cl_source_len,
+                                                algorithm_opencl_kernel(ctx->config->algorithm), required_extensions, 1);
         if (reset_err != CL_SUCCESS)
         {
           fprintf(stderr, "OpenCL reset failed for device %d: %d\n", thread_index, reset_err);
@@ -878,8 +882,8 @@ int start_mining_threads(StratumContext *ctx, MiningState *ms)
       }
     }
   }
-  /* GPU (OpenCL) threads: supported for both hoohash and pepepow.
-   * CUDA is not supported for pepepow. */
+  /* GPU (OpenCL) threads: supported for hoohash, hoohashv2 and pepepow.
+   * CUDA is not supported for pepepow and hoohashv2. */
   if (ctx->config->disable_gpu == false)
   {
     if (ctx->config->disable_opencl == false)
@@ -916,8 +920,7 @@ int start_mining_threads(StratumContext *ctx, MiningState *ms)
         }
       }
     }
-    if (ctx->config->disable_cuda == false &&
-        strcmp(ctx->config->algorithm, "pepepow") != 0)
+    if (ctx->config->disable_cuda == false && algorithm_has_cuda(ctx->config->algorithm))
     {
       ms->num_cuda_threads = ctx->cuda_device_count;
       ms->mining_cuda_threads = malloc(ms->num_cuda_threads * sizeof(pthread_t));
@@ -1013,6 +1016,7 @@ typedef struct
   CudaResources *cuda;
   int verify_count; /* nonces to check one by one (--benchmark-verify) */
   int pepepow;      /* Pepepow_hash kernel (32-bit nonces) instead of Hoohash_hash */
+  int v2;           /* Hoohash v2: HoohashV2_hash kernel, CalculateProofOfWorkValueV2 reference */
 } BenchDevice;
 
 /* PEPEPOW nonces are 32 bits: test ranges are moved below 2^28, so a launch
@@ -1031,7 +1035,10 @@ static void bench_cpu_hash(const BenchDevice *d, BenchJob *j, uint64_t nonce, ui
     return;
   }
   j->s.Nonce = nonce;
-  CalculateProofOfWorkValue(&j->s, out);
+  if (d->v2)
+    CalculateProofOfWorkValueV2(&j->s, out);
+  else
+    CalculateProofOfWorkValue(&j->s, out);
 }
 
 static cl_int bench_run_opencl(BenchDevice *d, BenchJob *j, uint64_t global, uint64_t local, uint8_t *target,
@@ -1505,7 +1512,8 @@ static int benchmark_opencl(StratumContext *ctx, OpenCLResources *resource, int 
     printf("  %s runs tuned settings: %s%sNL_BATCH_WG %u\n", res->name, resource->tune_options,
            resource->tune_options[0] ? ", " : "", resource->nl_batch_wg);
   BenchDevice d = {resource, resource->max_work_group_size > 0 ? resource->max_work_group_size : 64, NULL,
-                   ctx->config->benchmark_verify, strcmp(ctx->config->algorithm, "pepepow") == 0};
+                   ctx->config->benchmark_verify, algorithm_is_pepepow(ctx->config->algorithm),
+                   algorithm_is_hoohash_v2(ctx->config->algorithm)};
 
   res->verified = benchmark_verify(&d, res);
   benchmark_report_verify(res);
@@ -1549,6 +1557,7 @@ typedef struct
   uint64_t first_nonce;
   uint64_t hashes;
   int pepepow;
+  int v2;
 } BenchCpuThread;
 
 static void *benchmark_cpu_worker(void *arg)
@@ -1557,6 +1566,7 @@ static void *benchmark_cpu_worker(void *arg)
   BenchDevice d;
   memset(&d, 0, sizeof(d));
   d.pepepow = t->pepepow;
+  d.v2 = t->v2;
   BenchJob state;
   benchmark_make_job(&state, 0, t->pepepow);
   uint8_t out[DOMAIN_HASH_SIZE];
@@ -1595,7 +1605,8 @@ static void benchmark_cpu(StratumContext *ctx, int threads, int seconds, BenchRe
     work[i].ctx = ctx;
     work[i].stop = &stop;
     work[i].first_nonce = (uint64_t)i << 40;
-    work[i].pepepow = strcmp(ctx->config->algorithm, "pepepow") == 0;
+    work[i].pepepow = algorithm_is_pepepow(ctx->config->algorithm);
+    work[i].v2 = algorithm_is_hoohash_v2(ctx->config->algorithm);
     if (work[i].pepepow)
       work[i].first_nonce = (uint64_t)i << 26; /* 32-bit nonces */
     if (pthread_create(&ids[i], NULL, benchmark_cpu_worker, &work[i]) != 0)
@@ -1672,14 +1683,64 @@ static void benchmark_write_json(StratumContext *ctx, const char *path, int seco
   json_object_put(root);
 }
 
+/*
+ * Known answers of the Hoohash v2 CPU reference: the main_test.c vectors run
+ * through the upstream implementation (github.com/TMKCodes/hoohash, branch
+ * HoohashV2, 56f9e9e, gcc -ffp-contract=off). The GPU checks compare against
+ * this CPU code, so it must itself match upstream; a build that contracts
+ * FP64 multiply-adds into FMA, for example, would not.
+ */
+static int benchmark_check_v2_reference(void)
+{
+  static const struct
+  {
+    uint8_t prev[DOMAIN_HASH_SIZE];
+    int64_t timestamp;
+    uint64_t nonce;
+    const char *want;
+  } vec[2] = {
+      {{0xa4, 0x9d, 0xbc, 0x7d, 0x44, 0xae, 0x83, 0x25, 0x38, 0x23, 0x59, 0x2f, 0xd3, 0x88, 0xf2, 0x19,
+        0xf3, 0xcb, 0x83, 0x63, 0x9d, 0x54, 0xc9, 0xe4, 0xc3, 0x15, 0x4d, 0xb3, 0x6f, 0x2b, 0x51, 0x57},
+       1725374568455LL, 7598630810654817703ULL, "e2b07c2039747d4b4cf8a563194ca6314b1427b58bc5c65ebce3640e4583762e"},
+      {{0xb7, 0xc8, 0xf4, 0x3d, 0x8a, 0x99, 0xae, 0xcd, 0xd3, 0x79, 0x12, 0xc9, 0xad, 0x4f, 0x2e, 0x51,
+        0xc8, 0x00, 0x9f, 0x7c, 0xe1, 0xcd, 0xf6, 0xe3, 0xbe, 0x27, 0x67, 0x97, 0x2c, 0xc6, 0x8a, 0x1c},
+       1725374568234LL, 14449448288038978941ULL, "c5ae58dc6c4a0c0cefd2efef60babb2f7e1d97867a4efa997c7591b25cec10f9"},
+  };
+  static State s;
+  for (int v = 0; v < 2; v++)
+  {
+    uint8_t out[DOMAIN_HASH_SIZE];
+    char hex[DOMAIN_HASH_SIZE * 2 + 1];
+    memcpy(s.PrevHeader, vec[v].prev, DOMAIN_HASH_SIZE);
+    s.Timestamp = vec[v].timestamp;
+    s.Nonce = vec[v].nonce;
+    generateHoohashMatrix(s.PrevHeader, s.mat);
+    CalculateProofOfWorkValueV2(&s, out);
+    encode_hex_into(out, DOMAIN_HASH_SIZE, hex, sizeof(hex));
+    if (strcmp(hex, vec[v].want) != 0)
+    {
+      printf("  [FAIL] CPU Hoohash v2 reference: test vector %d gives %s, upstream %s.\n"
+             "         Was src/hoohash_v2.c compiled with FMA contraction or x87 FP64?\n",
+             v + 1, hex, vec[v].want);
+      return 0;
+    }
+  }
+  printf("  [ OK ] CPU Hoohash v2 reference matches the upstream test vectors\n");
+  return 1;
+}
+
 int run_hoohash_benchmark(StratumContext *ctx, int seconds, const char *json_path)
 {
   if (seconds < 1)
     seconds = 1;
   ctx->running = true;
+  const char *algo = ctx->config->algorithm;
   printf("\n%s benchmark: %d s per device (+%.1f s warm-up on GPUs), offline synthetic job.\n",
-         strcmp(ctx->config->algorithm, "pepepow") == 0 ? "PEPEPOW" : "Hoohash", seconds, benchmark_warmup_ms(seconds) / 1000.0);
+         algorithm_is_pepepow(algo) ? "PEPEPOW" : (algorithm_is_hoohash_v2(algo) ? "Hoohash v2" : "Hoohash"), seconds,
+         benchmark_warmup_ms(seconds) / 1000.0);
   printf("Each GPU is first checked against the CPU reference implementation.\n\n");
+  if (algorithm_is_hoohash_v2(algo) && !benchmark_check_v2_reference())
+    return 1;
 
   int capacity = (int)ctx->opencl_device_count + (int)ctx->cuda_device_count + 1;
   BenchResult *results = calloc((size_t)capacity, sizeof(BenchResult));
@@ -1766,10 +1827,10 @@ typedef struct
   int failed;
 } TuneCand;
 
-/* The kernel being tuned: Pepepow_hash (set per call) or Hoohash_hash. */
-static int tune_pepepow;
-#define TUNE_KERNEL (tune_pepepow ? "Pepepow_hash" : "Hoohash_hash")
-#define TUNE_ALGO (tune_pepepow ? "PEPEPOW" : "Hoohash")
+/* The kernel being tuned (set per call): Pepepow_hash, HoohashV2_hash or Hoohash_hash. */
+static int tune_pepepow, tune_v2;
+#define TUNE_KERNEL (tune_pepepow ? "Pepepow_hash" : (tune_v2 ? "HoohashV2_hash" : "Hoohash_hash"))
+#define TUNE_ALGO (tune_pepepow ? "PEPEPOW" : (tune_v2 ? "Hoohash v2" : "Hoohash"))
 
 static void tune_take(OpenCLResources *r, TuneCand *c)
 {
@@ -1859,7 +1920,7 @@ static int tune_build(StratumContext *ctx, OpenCLResources *r, TuneCand *c)
 static int tune_verify_quick(OpenCLResources *r, TuneCand *c, char *error, size_t error_size)
 {
   tune_put(r, c, 0);
-  BenchDevice d = {r, c->local, NULL, TUNE_QUICK_SINGLE, tune_pepepow};
+  BenchDevice d = {r, c->local, NULL, TUNE_QUICK_SINGLE, tune_pepepow, tune_v2};
   BenchResult res;
   memset(&res, 0, sizeof(res));
   snprintf(res.name, sizeof(res.name), "%s (%s)", r->device_name, c->label);
@@ -1898,7 +1959,7 @@ static int tune_verify_quick(OpenCLResources *r, TuneCand *c, char *error, size_
 static double tune_measure(OpenCLResources *r, TuneCand *c, unsigned batch, double ms, uint64_t *nonce_pos)
 {
   tune_put(r, c, batch);
-  BenchDevice d = {r, c->local, NULL, 0, tune_pepepow};
+  BenchDevice d = {r, c->local, NULL, 0, tune_pepepow, tune_v2};
   BenchJob state;
   benchmark_make_job(&state, 0, d.pepepow);
   uint8_t none[DOMAIN_HASH_SIZE], hash[DOMAIN_HASH_SIZE];
@@ -2097,7 +2158,8 @@ void opencl_autotune_hoohash(StratumContext *ctx, OpenCLResources *r, const char
   struct HoominerConfig *cfg = ctx->config;
   if (cfg->gpu_autotune == GPU_AUTOTUNE_OFF || !r->kernel)
     return;
-  tune_pepepow = cfg->algorithm && strcmp(cfg->algorithm, "pepepow") == 0;
+  tune_pepepow = algorithm_is_pepepow(cfg->algorithm);
+  tune_v2 = algorithm_is_hoohash_v2(cfg->algorithm);
   if (r->kernel_num_args <= (tune_pepepow ? 7u : 8u))
   {
     printf("Auto-tuner: this kernel has no NL_BATCH_WG argument (an older .cl file?); %s keeps its settings.\n",
@@ -2379,7 +2441,7 @@ void opencl_autotune_hoohash(StratumContext *ctx, OpenCLResources *r, const char
   /* 6. Full verification of the winner (as --benchmark does). */
   tune_put(r, win, win_batch);
   BenchDevice d = {r, r->max_work_group_size, NULL, cfg->benchmark_verify > 0 ? cfg->benchmark_verify : 4096,
-                   tune_pepepow};
+                   tune_pepepow, tune_v2};
   BenchResult res;
   memset(&res, 0, sizeof(res));
   snprintf(res.name, sizeof(res.name), "%s (tuned)", r->device_name);

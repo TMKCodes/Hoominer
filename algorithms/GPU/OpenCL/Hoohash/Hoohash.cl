@@ -3,6 +3,16 @@
 #pragma OPENCL SELECT_ROUNDING_MODE rte
 #pragma OPENCL FP_CONTRACT OFF
 
+// HOOHASH_V2=1 builds the Hoohash v2 proposal (github.com/TMKCodes/hoohash,
+// branch HoohashV2) instead of v1.1.0: the matrix step uses HooSin / HooCos /
+// HooExp (fmod, +, -, * only) and folds all 64 bits of every product into the
+// result, and the only kernel is HoohashV2_hash (same arguments as
+// Hoohash_hash). Everything else, scheduling and tunables included, is shared.
+// The host adds -DHOOHASH_V2=1 for --algorithm hoohashv2.
+#ifndef HOOHASH_V2
+#define HOOHASH_V2 0
+#endif
+
 #define BLAKE3_VERSION_STRING "1.8.2"
 #define BLAKE3_KEY_LEN 32
 #define BLAKE3_OUT_LEN 32
@@ -782,6 +792,121 @@ inline double hoohash_sqrt_plain(double s) {
 
 double HighComplexNonLinear(double x) { return HOOHASH_RSQRT1(x); }
 
+#if HOOHASH_V2
+// Hoohash v2: the reference's sin / cos / exp are HooSin / HooCos / HooExp,
+// built from fmod, +, -, * only, so every IEEE FP64 implementation gives the
+// same bits. Same constants and operation order as HooReduce, HooSinPoly,
+// HooCosPoly and HooExp in hoohash_v2.c (src/hoohash_v2.c in Hoominer).
+// - fmod is exact (the remainder is representable; OpenCL requires 0 ulp), +,
+//   -, * are correctly rounded (round to nearest even, see the pragmas above).
+// - No FMA: FP_CONTRACT is off, and each Horner step's multiply and add are
+//   separate statements besides, so they are not fused even by a compiler that
+//   ignores the pragma (clang fuses only within one expression by default).
+#define HOO_TWO_PI 0x1.921fb54442d18p+2 // 2*pi rounded to double
+#define HOO_PI 0x1.921fb54442d18p+1     // pi rounded to double
+// Correctly rounded 1/n!
+#define HOO_INV_F2 0x1.0000000000000p-1
+#define HOO_INV_F3 0x1.5555555555555p-3
+#define HOO_INV_F4 0x1.5555555555555p-5
+#define HOO_INV_F5 0x1.1111111111111p-7
+#define HOO_INV_F6 0x1.6c16c16c16c17p-10
+#define HOO_INV_F7 0x1.a01a01a01a01ap-13
+#define HOO_INV_F8 0x1.a01a01a01a01ap-16
+#define HOO_INV_F9 0x1.71de3a556c734p-19
+#define HOO_INV_F10 0x1.27e4fb7789f5cp-22
+#define HOO_INV_F11 0x1.ae64567f544e4p-26
+#define HOO_INV_F12 0x1.1eed8eff8d898p-29
+#define HOO_INV_F13 0x1.6124613a86d09p-33
+#define HOO_INV_F14 0x1.93974a8c07c9dp-37
+#define HOO_INV_F15 0x1.ae7f3e733b81fp-41
+#define HOO_INV_F16 0x1.ae7f3e733b81fp-45
+#define HOO_INV_F17 0x1.952c77030ad4ap-49
+#define HOO_INV_F18 0x1.6827863b97d97p-53
+#define HOO_INV_F19 0x1.2f49b46814157p-57
+#define HOO_INV_F20 0x1.e542ba4020225p-62
+#define HOO_INV_F21 0x1.71b8ef6dcf572p-66
+#define HOO_INV_F22 0x1.0ce396db7f853p-70
+#define HOO_INV_F23 0x1.761b41316381ap-75
+#define HOO_INV_F24 0x1.f2cf01972f578p-80
+#define HOO_INV_F25 0x1.3f3ccdd165fa9p-84
+// One Horner step: a = a * x + c (HOO_MA) or a = a * x - c (HOO_MS), two roundings.
+#define HOO_MA(a, x, c) { a = a * (x); a = a + (c); }
+#define HOO_MS(a, x, c) { a = a * (x); a = a - (c); }
+
+// x reduced to [-pi, pi): fmod(x, 2pi) (+ 2pi if negative) - pi.
+inline double HooReduce(double x) {
+  double t = fmod(x, HOO_TWO_PI);
+  if (t < 0.0) {
+    t = t + HOO_TWO_PI;
+  }
+  return t - HOO_PI;
+}
+
+// sin(u), Taylor series to u^25.
+inline double HooSinPoly(double u) {
+  double u2 = u * u;
+  double s = HOO_INV_F25;
+  HOO_MS(s, u2, HOO_INV_F23)
+  HOO_MA(s, u2, HOO_INV_F21)
+  HOO_MS(s, u2, HOO_INV_F19)
+  HOO_MA(s, u2, HOO_INV_F17)
+  HOO_MS(s, u2, HOO_INV_F15)
+  HOO_MA(s, u2, HOO_INV_F13)
+  HOO_MS(s, u2, HOO_INV_F11)
+  HOO_MA(s, u2, HOO_INV_F9)
+  HOO_MS(s, u2, HOO_INV_F7)
+  HOO_MA(s, u2, HOO_INV_F5)
+  HOO_MS(s, u2, HOO_INV_F3)
+  HOO_MA(s, u2, 1.0)
+  return s * u;
+}
+
+// cos(u), Taylor series to u^24.
+inline double HooCosPoly(double u) {
+  double u2 = u * u;
+  double c = HOO_INV_F24;
+  HOO_MS(c, u2, HOO_INV_F22)
+  HOO_MA(c, u2, HOO_INV_F20)
+  HOO_MS(c, u2, HOO_INV_F18)
+  HOO_MA(c, u2, HOO_INV_F16)
+  HOO_MS(c, u2, HOO_INV_F14)
+  HOO_MA(c, u2, HOO_INV_F12)
+  HOO_MS(c, u2, HOO_INV_F10)
+  HOO_MA(c, u2, HOO_INV_F8)
+  HOO_MS(c, u2, HOO_INV_F6)
+  HOO_MA(c, u2, HOO_INV_F4)
+  HOO_MS(c, u2, HOO_INV_F2)
+  HOO_MA(c, u2, 1.0)
+  return c;
+}
+
+// exp(y), Taylor series to y^20 (y = HooSin + HooCos, |y| <= ~1.42).
+inline double HooExp(double y) {
+  double e = HOO_INV_F20;
+  HOO_MA(e, y, HOO_INV_F19)
+  HOO_MA(e, y, HOO_INV_F18)
+  HOO_MA(e, y, HOO_INV_F17)
+  HOO_MA(e, y, HOO_INV_F16)
+  HOO_MA(e, y, HOO_INV_F15)
+  HOO_MA(e, y, HOO_INV_F14)
+  HOO_MA(e, y, HOO_INV_F13)
+  HOO_MA(e, y, HOO_INV_F12)
+  HOO_MA(e, y, HOO_INV_F11)
+  HOO_MA(e, y, HOO_INV_F10)
+  HOO_MA(e, y, HOO_INV_F9)
+  HOO_MA(e, y, HOO_INV_F8)
+  HOO_MA(e, y, HOO_INV_F7)
+  HOO_MA(e, y, HOO_INV_F6)
+  HOO_MA(e, y, HOO_INV_F5)
+  HOO_MA(e, y, HOO_INV_F4)
+  HOO_MA(e, y, HOO_INV_F3)
+  HOO_MA(e, y, HOO_INV_F2)
+  HOO_MA(e, y, 1.0)
+  HOO_MA(e, y, 1.0)
+  return e;
+}
+#endif
+
 // The reference computes y = x * 1e-6, t1 = y/8 - floor(y/8),
 // t2 = y/4 - floor(y/4), a = 1 + t2, and branches on t1 < 0.33, t1 < 0.66 and
 // t2 < 0.25 / 0.5 / 0.75. Here only y is fp64; t1, t2 and a come from y's bits
@@ -841,17 +966,34 @@ double ComplexNonLinear(double x) {
   // Exact: OCML sin(x) and sincos(x) run the same reduction and kernels, so
   // they agree bit for bit (checked on 1.7e8 arguments, 0 mismatches).
   if (one66) {
+#if HOOHASH_V2
+    // v2, as V2MediumComplexNonLinear / V2IntermediateComplexNonLinear: one
+    // reduction r = HooReduce(arg) shared by both.
+    // Medium: HooExp(HooSin + HooCos) = HooExp(-HooSinPoly(r) - HooCosPoly(r)).
+    // Intermediate: HooSin(arg)^2 with HooSin(arg) = -HooSinPoly(r).
+    double r = HooReduce(arg);
+    double sp = HooSinPoly(r);
+    if (one33) {
+      return HooExp(-sp - HooCosPoly(r));
+    }
+#else
     double cos_x;
     double sin_x = sincos(arg, &cos_x);
     if (one33) {
       return exp(sin_x + cos_x);
     }
+#endif
     // arg == PI / 2 || arg == 3 * PI / 2 as an integer compare: equal finite
     // nonzero doubles have equal bits.
     if (as_ulong(arg) == as_ulong(PI / 2) || as_ulong(arg) == as_ulong(3 * PI / 2)) {
       return 0; // Avoid singularity
     }
+#if HOOHASH_V2
+    double s = -sp;
+    return s * s;
+#else
     return sin_x * sin_x;
+#endif
   }
   return HighComplexNonLinear(arg);
 }
@@ -910,7 +1052,12 @@ inline bool hoohash_nl_needed23(double x) {
 // [0, 1] and 1 / sqrt(|x| + 1) is in (0, 1]. So the loop body is unreachable
 // and rounds stays 1.0 (x * 1.0 == x). Dropping it removes a second inlined
 // copy of the whole ComplexNonLinear code. (The CPU reference would loop
-// forever in that case, since it never recomputes the value.)
+// forever in that case, since it never recomputes the value.) The same holds
+// for v2: HooReduce maps a finite argument into [-pi, pi), where the sin / cos
+// polynomials stay within ~1e-14 of sin / cos, so HooExp's argument is in
+// [-1.42, 1.42], where its polynomial is within ~1e-15 of exp (in [0.24, 4.12]),
+// and HooSin^2 is in [0, 1]. These ranges also keep every term >= 0 and the
+// row-sum bound below (< 2^23) valid.
 double ForComplex(double forComplex) { return ComplexNonLinear(forComplex); }
 
 ulong rotl(const ulong x, int k) { return (x << k) | (x >> (64 - k)); }
@@ -1006,14 +1153,37 @@ inline ulong hoohash_trunc_u64(double x) {
   return e < 0 ? 0ul : t;
 }
 
+#if HOOHASH_V2
+// v2: scaledValues[r] folds all 64 bits of a = bits(product[2r]) and
+// b = bits(product[2r + 1]): v = a ^ rotl(b, 32); v ^= v >> 32; v ^= v >> 16;
+// v ^= v >> 8; low byte. That byte is the XOR of all 8 bytes of v, which is
+// the XOR of all 16 bytes of a and b (the rotation only reorders b's bytes).
+// So a row is folded to the 32-bit hi ^ lo of its bits at its end, and a row
+// pair's byte is the XOR of the 4 bytes of (fold(a) ^ fold(b)).
+inline ulong hoohash_row_value(double x) {
+  uint2 w = as_uint2(x);
+  return (ulong)(w.x ^ w.y);
+}
+inline uint hoohash_fold8(uint x) {
+  x ^= x >> 16;
+  x ^= x >> 8;
+  return x & 0xFFu;
+}
+#define HOOHASH_PAIR_BYTE(a, b) ((ulong)hoohash_fold8((uint)((a) ^ (b))))
+#else
+// v1.1.0: scaledValues[r] = ((ulong)product[2r] + (ulong)product[2r + 1]) & 0xFF.
+#define hoohash_row_value(x) hoohash_trunc_u64(x)
+#define HOOHASH_PAIR_BYTE(a, b) (((a) + (b)) & 0xFFul)
+#endif
+
 // After the step at k: end of row -> fold product[i] into the scaled bytes.
 inline void hoohash_advance(uint *k, double *acc, ulong *prev, ulong *s0,
                             ulong *s1, ulong *s2, ulong *s3) {
   uint kk = *k;
   if ((kk & 63u) == 63u) {
-    ulong p = hoohash_trunc_u64(*acc);
+    ulong p = hoohash_row_value(*acc);
     if (kk & 64u) {
-      ulong b = (*prev + p) & 0xFFul;
+      ulong b = HOOHASH_PAIR_BYTE(*prev, p);
       *s0 = (*s0 << 8) | (*s1 >> 56);
       *s1 = (*s1 << 8) | (*s2 >> 56);
       *s2 = (*s2 << 8) | (*s3 >> 56);
@@ -1170,15 +1340,26 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 // The tests use K1 = (k + 1) << SH: k ends a row iff (k + 1) & 63 == 0, the
 // row is odd iff (k + 1) & 64 == 0 there, and k & 511 == 511 iff
 // (k + 1) & 511 == 0. So the loop keeps only one copy of its step counter.
+// HQ_ROW_VALUE(hi, lo) is what a row contributes, from acc's high / low words,
+// and HQ_PAIR_BYTE the row pair's result byte: v1 the floor(acc) above (acc >= 0,
+// so hi >> 20 is the biased exponent) and the low byte of the sum; v2 the
+// 32-bit fold hi ^ lo and the XOR of the 4 bytes of both folds (see
+// hoohash_row_value), which needs no bound on acc.
+#if HOOHASH_V2
+#define HQ_ROW_VALUE(hi, lo) ((hi) ^ (lo))
+#define HQ_PAIR_BYTE(a, b) hoohash_fold8((a) ^ (b))
+#else
+#define HQ_ROW_VALUE(hi, lo) \
+  ((((((hi) & 0xFFFFFu) | 0x100000u) << 2) | ((lo) >> 30)) >> (1045u - max((hi) >> 20, 1014u)))
+#define HQ_PAIR_BYTE(a, b) (((a) + (b)) & 0xFFu)
+#endif
 #define HOOHASH_ADVANCE_WG_S(K, SH)                                              \
   {                                                                              \
     uint K1_ = (K) + (1u << (SH));                                               \
     if ((K1_ & (63u << (SH))) == 0u) {                                           \
       uint ahi_ = as_uint2(acc).y, alo_ = as_uint2(acc).x;                       \
-      uint ex_ = ahi_ >> 20; /* acc >= 0: no sign bit */                         \
-      uint m30_ = (((ahi_ & 0xFFFFFu) | 0x100000u) << 2) | (alo_ >> 30);         \
-      uint p_ = m30_ >> (1045u - max(ex_, 1014u));                               \
-      uint ncur_ = (cur << 8) | ((prev + p_) & 0xFFu);                           \
+      uint p_ = HQ_ROW_VALUE(ahi_, alo_);                                        \
+      uint ncur_ = (cur << 8) | HQ_PAIR_BYTE(prev, p_);                          \
       bool odd_ = (K1_ & (64u << (SH))) == 0u;                                   \
       cur = odd_ ? ncur_ : cur;                                                  \
       prev = p_; /* read at the next odd row only after the even row sets it */ \
@@ -1542,7 +1723,14 @@ typedef struct {
 #define HOOHASH_MATRIX_STEP(mat, tab, first, out, nonce, nlb)                       do {                                                                             (void)(nlb);                                                                   (void)nl_queue_none;                                                           HoohashMatrixMultiplication(mat, tab, first, out, nonce, NL_BATCH);          } while (0)
 #endif
 
-__kernel HOOHASH_KERNEL_ATTR void Hoohash_hash(const ulong local_size, const ulong start_nonce,
+// Hoohash: Hoohash_hash, or in a HOOHASH_V2 build HoohashV2_hash (the same
+// kernel and arguments; the matrix step computes v2).
+#if HOOHASH_V2
+#define HOOHASH_KERNEL_NAME HoohashV2_hash
+#else
+#define HOOHASH_KERNEL_NAME Hoohash_hash
+#endif
+__kernel HOOHASH_KERNEL_ATTR void HOOHASH_KERNEL_NAME(const ulong local_size, const ulong start_nonce,
                            __global uchar *previous_header,
                            __global long *timestamp, __global const double *matrix,
                            __global uchar *target,
@@ -1608,8 +1796,10 @@ __kernel HOOHASH_KERNEL_ATTR void Hoohash_hash(const ulong local_size, const ulo
   }
 }
 
+#if !HOOHASH_V2
 // PEPEPOW: BLAKE3 of the 80-byte header with the nonce, then the same matrix
 // step as Hoohash (same tunables, attributes and nl_batch_wg argument).
+// (Not in a HOOHASH_V2 build: PEPEPOW uses the v1.1.0 matrix step.)
 __kernel HOOHASH_KERNEL_ATTR void Pepepow_hash(const ulong local_size, const ulong start_nonce,
                            __global const uchar *header_template,
                            __global const double *matrix, __global uchar *target,
@@ -1667,3 +1857,4 @@ __kernel HOOHASH_KERNEL_ATTR void Pepepow_hash(const ulong local_size, const ulo
     }
   }
 }
+#endif

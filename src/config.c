@@ -298,7 +298,7 @@ void show_config(char **argv)
   const char *program_name = (argv && argv[0]) ? argv[0] : "hoominer";
   printf("Usage: %s [--stratum <stratum+tcp://domain:port> [stratum+tcp://domain:port ...]] [--user <user>] [--pass <pass>]\n", program_name);
   printf("\nGeneral parameters: \n");
-  printf("--algorithm <algorithm>\t\tThe algorithm to mine, by default 'hoohash'.\n");
+  printf("--algorithm <algorithm>\t\tThe algorithm to mine: 'hoohash' (default), 'hoohashv2' (Hoohash v2 proposal, OpenCL and CPU only) or 'pepepow'.\n");
   printf("--stratum stratum+tcp://domain:port, stratum+tcp://domain:port \t\tThe stratum protocol://address:port to specify connection points (stratum+ssl:// or stratum+tls:// to enable SSL/TLS). Multiple URLs separated by spaces.\n");
   printf("--user <user>\t\t\t\tStratum username (Usually mining wallet address).\n");
   printf("--password <password>\t\t\tStratum password (Usually not required or used as additional stratum parameters).\n");

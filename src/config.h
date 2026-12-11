@@ -70,6 +70,39 @@ struct HoominerConfig
   int selected_gpus_num;
 };
 
+/*
+ * --algorithm values: "hoohash" (default), "hoohashv2" and "pepepow".
+ * hoohashv2 is the Hoohash v2 proposal (github.com/TMKCodes/hoohash, branch
+ * HoohashV2): the same jobs, stratum messages and nonces as hoohash, another
+ * proof of work (CalculateProofOfWorkValueV2 / OpenCL HoohashV2_hash). It has
+ * no CUDA kernel, so it mines on OpenCL GPUs and the CPU only.
+ */
+static inline bool algorithm_is_hoohash_v2(const char *algorithm)
+{
+  return algorithm && strcmp(algorithm, "hoohashv2") == 0;
+}
+
+static inline bool algorithm_is_pepepow(const char *algorithm)
+{
+  return algorithm && strcmp(algorithm, "pepepow") == 0;
+}
+
+/* The algorithm has a CUDA kernel (hoohash only). */
+static inline bool algorithm_has_cuda(const char *algorithm)
+{
+  return !algorithm_is_pepepow(algorithm) && !algorithm_is_hoohash_v2(algorithm);
+}
+
+/* OpenCL kernel of the algorithm in Hoohash.cl. */
+static inline const char *algorithm_opencl_kernel(const char *algorithm)
+{
+  if (algorithm_is_pepepow(algorithm))
+    return "Pepepow_hash";
+  if (algorithm_is_hoohash_v2(algorithm))
+    return "HoohashV2_hash";
+  return "Hoohash_hash";
+}
+
 void parse_args(int argc, char **argv, struct HoominerConfig *config);
 int clamp_intensity(int percent);
 struct StratumConfig *get_stratum(struct HoominerConfig *config, int current_index);

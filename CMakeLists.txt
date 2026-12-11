@@ -18,6 +18,7 @@ set(HOOMINER_SRC
   src/datatypes.c
   src/hoominer.c
   src/hoohash_cl_data.c
+  src/hoohash_v2.c
   src/miner-hoohash.c
   src/miner-pepepow.c
   src/opencl-host.c
@@ -31,6 +32,11 @@ set(HOOMINER_SRC
 if(NOT HOOMINER_DISABLE_CUDA)
   list(APPEND HOOMINER_SRC src/cuda-host.cu)
 endif()
+
+# Hoohash v2 must be bit-exact FP64: never contract a*b+c into an FMA. (MSVC
+# /fp:precise does not contract since VS 2022; spelled out in case of /fp:fast.)
+set_source_files_properties(src/hoohash_v2.c PROPERTIES COMPILE_OPTIONS
+  "$<IF:$<C_COMPILER_ID:MSVC>,/fp:precise,-ffp-contract=off>")
 
 # hoohash static library
 add_library(hoohash STATIC

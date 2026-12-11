@@ -468,13 +468,13 @@ OpenCLResources *initalize_all_opencl_gpus(StratumContext *ctx, cl_uint *device_
 
   /*
    * Skip NVIDIA OpenCL devices only when CUDA mining is actually in play.
-   * For PEPEPOW there is no CUDA backend, so excluding NVIDIA here would
-   * wrongly disable GPU mining on NVIDIA-only rigs.
+   * For PEPEPOW and Hoohash v2 there is no CUDA backend, so excluding NVIDIA
+   * here would wrongly disable GPU mining on NVIDIA-only rigs.
    */
   const bool skip_nvidia_opencl =
       (ctx->config->disable_cuda == false) &&
       (ctx->config->algorithm != NULL) &&
-      (strcmp(ctx->config->algorithm, "pepepow") != 0);
+      algorithm_has_cuda(ctx->config->algorithm);
 
   /* Build a flat list of candidate GPU devices across all platforms. */
   cl_device_id *candidate_devices = NULL;
@@ -745,6 +745,11 @@ static int hoohash_build_options(OpenCLResources *resource, const char *kernel_n
   /* The auto-tuner's choice goes first, so it counts as defined below. */
   if (resource->tune_options[0] && !append_build_option(opts, size, resource->tune_options))
     return 0;
+  /* HoohashV2_hash exists only in a HOOHASH_V2 build (the matrix step then
+   * computes Hoohash v2; Hoohash_hash / Pepepow_hash are compiled out). */
+  if (strcmp(kernel_name, "HoohashV2_hash") == 0 && !opencl_build_option_define(opts, "HOOHASH_V2", &v) &&
+      !append_build_option(opts, size, "-DHOOHASH_V2=1"))
+    return 0;
   if (opencl_build_option_define(opts, "HOOHASH_RDNA", &v))
     rdna = v != 0;
   else
@@ -969,10 +974,11 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
     }
   }
 
-  /* Matrix-step tuning options (see hoohash_build_options): both kernels use
+  /* Matrix-step tuning options (see hoohash_build_options): all kernels use
    * the same work-group path. */
   resource->wg_limit = 0;
-  if (strcmp(kernel_name, "Hoohash_hash") == 0 || strcmp(kernel_name, "Pepepow_hash") == 0)
+  if (strcmp(kernel_name, "Hoohash_hash") == 0 || strcmp(kernel_name, "Pepepow_hash") == 0 ||
+      strcmp(kernel_name, "HoohashV2_hash") == 0)
   {
     if (!build_options_ptr)
       build_options[0] = '\0';

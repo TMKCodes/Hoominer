@@ -540,7 +540,7 @@ int initialize_mining(StratumContext *ctx, const char *username, const char *alg
       if (ctx->config->list_gpus == false)
       {
         printf("OpenCL devices found: %d\n", ctx->opencl_device_count);
-        const char *kernel_name = strcmp(algorithm, "pepepow") == 0 ? "Pepepow_hash" : "Hoohash_hash";
+        const char *kernel_name = algorithm_opencl_kernel(algorithm);
         const char *required_extensions[] = {"cl_khr_fp64"};
         cl_uint kept = 0;
         for (cl_uint i = 0; i < ctx->opencl_device_count; i++)
@@ -564,8 +564,8 @@ int initialize_mining(StratumContext *ctx, const char *username, const char *alg
         ctx->opencl_device_count = kept;
       }
     }
-    /* CUDA is not supported for PEPEPOW. */
-    if (ctx->config->disable_cuda == false && strcmp(algorithm, "pepepow") != 0)
+    /* CUDA is not supported for PEPEPOW and Hoohash v2. */
+    if (ctx->config->disable_cuda == false && algorithm_has_cuda(algorithm))
     {
       ctx->cuda_resources = initialize_all_cuda_gpus(&ctx->cuda_device_count, ctx->config->selected_gpus, ctx->config->selected_gpus_num);
       if (ctx->cuda_resources != NULL && ctx->config->list_gpus == false)
@@ -752,9 +752,10 @@ int main(int argc, char **argv)
 
   if (config->benchmark == true)
   {
-    if (strcmp(config->algorithm, "hoohash") != 0 && strcmp(config->algorithm, "pepepow") != 0)
+    if (strcmp(config->algorithm, "hoohash") != 0 && !algorithm_is_hoohash_v2(config->algorithm) &&
+        !algorithm_is_pepepow(config->algorithm))
     {
-      printf("--benchmark supports --algorithm hoohash and pepepow.\n");
+      printf("--benchmark supports --algorithm hoohash, hoohashv2 and pepepow.\n");
       cleanup(1);
       return 1;
     }

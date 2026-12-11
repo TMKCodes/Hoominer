@@ -360,7 +360,7 @@ void process_stratum_message(json_object *message, StratumContext *ctx, MiningSt
         //    ]
         // }
       }
-      else if (!strcmp(ctx->config->algorithm, "hoohash"))
+      else if (!strcmp(ctx->config->algorithm, "hoohash") || algorithm_is_hoohash_v2(ctx->config->algorithm))
       {
         // {
         //   "id":1,

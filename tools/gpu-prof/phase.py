@@ -38,15 +38,17 @@ def sub1(pat, rep, s, what):
 i = src.find("__kernel HOOHASH_KERNEL_ATTR void Pepepow_hash")
 if i < 0:
     sys.exit("phase.py: anchor not found: Pepepow_hash")
-j = src.rfind("\n//", 0, i)  # drop its comment block too
+j = src.rfind("\n#if !HOOHASH_V2", 0, i)  # its #if (closed at the end of the file) and comment block
+if j < 0 or i - j >= 400:
+    j = src.rfind("\n//", 0, i)  # older kernels: just the comment block
 src = src[: j if j > 0 and i - j < 400 else i] + "\n"
 
 # 2. Extra argument: matrix step function, macro call, kernel signature.
 src = sub1(r"(void HoohashMatrixMultiplicationWG\(.*?const uint nl_batch)\)",
            r"\1, __global ulong *hprof)", src, "WG function signature")
 src = sub1(r"(\(nlb\) \? \(nlb\) : \(uint\)NL_BATCH_WG)\)", r"\1, hprof)", src, "macro call")
-src = sub1(r"(void Hoohash_hash\(.*?const uint nl_batch_wg)\)", r"\1, __global ulong *hprof)",
-           src, "kernel signature")
+src = sub1(r"(void (?:Hoohash_hash|HOOHASH_KERNEL_NAME)\(.*?const uint nl_batch_wg)\)",
+           r"\1, __global ulong *hprof)", src, "kernel signature")
 
 # 3. Marks. HP_MARK(i) adds the time since the last mark to phase i.
 MARK = ("#define HP_MARK(i) { ulong hp_t_ = __builtin_amdgcn_s_memtime(); "
@@ -88,7 +90,8 @@ if args.keep:
 opts = "-O3 -cl-std=CL1.2 " + args.opts
 ctx = cl.Context([cl.get_platforms()[0].get_devices()[0]])
 q = cl.CommandQueue(ctx)
-k = cl.Program(ctx, src).build(options=opts).Hoohash_hash
+kname = "HoohashV2_hash" if re.search(r"-DHOOHASH_V2(=1)?(\s|$)", opts) else "Hoohash_hash"
+k = getattr(cl.Program(ctx, src).build(options=opts), kname)
 rng = np.random.default_rng(1)
 mf = cl.mem_flags
 mat = (rng.integers(0, 2**32, 4096).astype(np.float64) / 4294967295.0 * 1e6)

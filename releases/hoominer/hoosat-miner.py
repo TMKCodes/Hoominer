@@ -65,6 +65,7 @@ WORKER_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 
 CHART_WINDOWS = {"5 minutes": 300, "15 minutes": 900, "1 hour": 3600, "6 hours": HISTORY_SECONDS}
 AUTOTUNE_MODES = ("auto", "off", "force")
+NO_CUDA_ALGORITHMS = ("pepepow", "hoohashv2")  # --algorithm values without a CUDA kernel
 CPU_PRIORITIES = ("normal", "below-normal", "low", "idle")
 INTENSITY_STEP = 5                # slider granularity, percent
 INTENSITY_APPLY_DELAY_MS = 400    # wait for the slider to settle before telling the miner
@@ -791,7 +792,9 @@ class MinerGUI:
         self._reg(ttk.Radiobutton(algo, text="Hoohash (Hoosat)", variable=self.v["algorithm"],
                                   value="hoohash")).grid(row=0, column=0, sticky="w", padx=(0, 20))
         self._reg(ttk.Radiobutton(algo, text="Pepepow (OpenCL and CPU only)", variable=self.v["algorithm"],
-                                  value="pepepow")).grid(row=0, column=1, sticky="w")
+                                  value="pepepow")).grid(row=0, column=1, sticky="w", padx=(0, 20))
+        self._reg(ttk.Radiobutton(algo, text="Hoohash v2 proposal (OpenCL and CPU only)",
+                                  variable=self.v["algorithm"], value="hoohashv2")).grid(row=0, column=2, sticky="w")
 
         dev = ttk.LabelFrame(tab, text="Devices", padding=10)
         dev.grid(row=3, column=0, sticky="ew", pady=(10, 0))
@@ -1307,8 +1310,8 @@ class MinerGUI:
     def _on_var_change(self, name: str) -> None:
         if self.loading:
             return
-        if name == "algorithm" and self.v["algorithm"].get() == "pepepow":
-            self.v["use_cuda"].set(False)  # pepepow has no CUDA kernel
+        if name == "algorithm" and self.v["algorithm"].get() in NO_CUDA_ALGORITHMS:
+            self.v["use_cuda"].set(False)  # no CUDA kernel for this algorithm
         if name in ("use_cpu", "use_gpu", "use_opencl", "use_cuda", "algorithm"):
             self._update_dependent_states()
         if name == "log_to_file" and not self.v["log_to_file"].get():
@@ -1329,7 +1332,7 @@ class MinerGUI:
         gpu = bool(self.v["use_gpu"].get())
         for w in (self.opencl_check, self.cuda_check, self.gpu_ids_entry, self.detect_button):
             w.configure(state="normal" if gpu else "disabled")
-        if self.v["algorithm"].get() == "pepepow":
+        if self.v["algorithm"].get() in NO_CUDA_ALGORITHMS:
             self.cuda_check.configure(state="disabled")
         cpu = bool(self.v["use_cpu"].get())
         self.cpu_threads_spin.configure(state="normal" if cpu else "disabled")

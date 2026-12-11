@@ -30,7 +30,7 @@ The benchmark runs offline. It checks every GPU's hashes against the CPU referen
 | `--pass <password>` | Stratum password (also `--password`). |
 | `--worker <name>` | Worker name, sent to the pool as `<user>.<name>`. Not used for the developer fee. |
 | `--failback <minutes>` | While mining on a backup pool, go back to the first pool after this many minutes (default 0 = stay on the backup). If the first pool is still down, the miner continues with the backups. |
-| `--algorithm <name>` | `hoohash` (default) or `pepepow`. |
+| `--algorithm <name>` | `hoohash` (default), `hoohashv2` or `pepepow`. `hoohashv2` is the [Hoohash v2 proposal](https://github.com/TMKCodes/hoohash/tree/HoohashV2) (OpenCL GPUs and CPU, no CUDA), mainly for benchmarking it against `hoohash`. |
 | `--disable-cpu`, `--disable-gpu`, `--disable-opencl`, `--disable-cuda` | Turn off a backend. |
 | `--cpu-threads <n>` | Number of CPU mining threads (default: all cores). |
 | `--cpu-intensity <percent>`, `--gpu-intensity <percent>` | Mine this share of the time, 1-100 (default 100). After each GPU batch (or about 50 ms of CPU hashing) the device idles for the rest, which lowers power, heat and fan noise; the hashrate drops in proportion. Can be changed while mining, see `POST /intensity` below. |
@@ -61,7 +61,7 @@ The benchmark runs offline. It checks every GPU's hashes against the CPU referen
 - **CUDA kernels.** For each NVIDIA GPU the miner loads `cubins/hoohash_sm_XY.cubin` for its exact compute capability. If there is none, it tries an older cubin of the same major version, then `cubins/hoohash.ptx`, which the driver compiles on first start.
 - **Connection.** When the pool drops or cannot be reached, the miner moves on to the next configured pool. After every pool has failed in a row, it waits 2, 4, 8 … up to 60 seconds between rounds. It never exits on its own.
 - **Developer fee.** 1% of mining time goes to the developer: Hoohash to `hoosat:qzemxtcz54tvjcd5pwvh8d494997k762md4t8q9aw3kxjy4qjtmtsqtdlw3gh`, PEPEPOW to `PQiPkLJF4qe3DEPK71HCvt1D6gQNi24GFf`. After every 198 minutes of mining, the miner reconnects to the same pool with that address for 2 minutes, then switches back. The console shows `Developer fee:` lines when it switches. Shares found during these 2 minutes are counted in the statistics.
-- **GPU auto-tuning.** At the first start on a new GPU model, driver or miner version, each OpenCL GPU spends 1-3 minutes finding its fastest kernel settings for the selected algorithm (work-group size, register cap, linear steps between nonlinear phases) before it starts mining. Every candidate is checked against the CPU reference before it is timed, the winner must beat the defaults by 1% in a second measurement, and it then passes the same verification as `--benchmark`. The result is saved to `hoominer-tune.json`, so later starts only rebuild and quick-check it. Identical GPUs share one tuning run; Hoohash and PEPEPOW are tuned separately. Settings you pass with `--opencl-build-options -D...` are never changed.
+- **GPU auto-tuning.** At the first start on a new GPU model, driver or miner version, each OpenCL GPU spends 1-3 minutes finding its fastest kernel settings for the selected algorithm (work-group size, register cap, linear steps between nonlinear phases) before it starts mining. Every candidate is checked against the CPU reference before it is timed, the winner must beat the defaults by 1% in a second measurement, and it then passes the same verification as `--benchmark`. The result is saved to `hoominer-tune.json`, so later starts only rebuild and quick-check it. Identical GPUs share one tuning run; Hoohash, Hoohash v2 and PEPEPOW are tuned separately. Settings you pass with `--opencl-build-options -D...` are never changed.
 - **Statistics.** Every 10 seconds (`--stats-interval`) the console shows per-device hashrate (10-second average), accepted, stale and rejected shares, a total row and uptime.
 
 ## HTTP API
@@ -100,7 +100,7 @@ python tools/bench.py --best                         # put the fastest verified 
 - Each run is compared with the previous and the best verified run on the same machine and device. A copy of every kernel measured is kept in `bench/kernels/<sha>.cl`, so any result can be reproduced.
 - bench.py runs the miner with `--gpu-autotune off`, so it measures the kernel's own settings; `--autotune auto|force` measures with the tuner.
 - `-n 3` repeats the run and records the median. `-s` sets the measured seconds (a short warm-up is not counted). Arguments after `--` go to the miner, for example `-- --opencl-build-options "-cl-mad-enable"`.
-- `-- --algorithm pepepow` benchmarks the PEPEPOW kernel; its history is kept apart from Hoohash's. `--best` restores Hoohash runs only.
+- `-- --algorithm pepepow` benchmarks the PEPEPOW kernel and `-- --algorithm hoohashv2` the Hoohash v2 proposal (the same kernel file built with `-DHOOHASH_V2=1`); their histories are kept apart from Hoohash's. `--best` restores Hoohash runs only.
 - The exit code is 2 when a GPU fails verification and 1 on any other error.
 
 ## Building

@@ -126,6 +126,9 @@ $(BUILD_DIR):
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
+# Hoohash v2 must be bit-exact FP64: never contract a*b+c into an FMA
+$(BUILD_DIR)/hoohash_v2.o: NVCCFLAGS += -Xcompiler -ffp-contract=off
+
 # Compile .cu files with nvcc
 $(BUILD_DIR)/%.cu.o: $(SRC_DIR)/%.cu | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
