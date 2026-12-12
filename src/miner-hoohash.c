@@ -576,6 +576,35 @@ void *mining_cpu_thread(void *arg)
   return NULL;
 }
 
+/*
+ * Every GPU hit is hashed again on the CPU before it is submitted. The fast
+ * GPU kernels (fixed-point matrix step, the default) get about 1 hash in 6000
+ * wrong, so a reported hit can be a wrong hash; only a CPU hash that meets the
+ * target is submitted (as `cpu_hash`). A wrong hash only loses that nonce.
+ * Returns 1 if the CPU hash meets the target.
+ */
+static int gpu_hit_recheck(StratumContext *ctx, State *state, uint64_t nonce, const uint8_t *gpu_hash,
+                           const uint8_t *target, uint8_t cpu_hash[DOMAIN_HASH_SIZE], const char *device)
+{
+  static volatile long rejected = 0;
+  state->Nonce = nonce;
+  if (algorithm_is_hoohash_v2(ctx->config->algorithm))
+    CalculateProofOfWorkValueV2(state, cpu_hash);
+  else
+    CalculateProofOfWorkValue(state, cpu_hash);
+  if (compare_target(cpu_hash, (uint8_t *)target, DOMAIN_HASH_SIZE) <= 0)
+    return 1;
+  long n = ++rejected; /* statistics only; a lost update is harmless */
+  if (ctx->config->debug == 1 || memcmp(cpu_hash, gpu_hash, DOMAIN_HASH_SIZE) == 0)
+  {
+    /* Equal hashes that miss the target mean the GPU's target test is wrong. */
+    printf("%s: GPU hit nonce %" PRIu64 " not confirmed by the CPU, not submitted (%ld so far)\n", device, nonce, n);
+    print_hex("CPU Result", cpu_hash, DOMAIN_HASH_SIZE);
+    print_hex("GPU Result", gpu_hash, DOMAIN_HASH_SIZE);
+  }
+  return 0;
+}
+
 void *mining_opencl_thread(void *arg)
 {
   MiningThread *mt = (MiningThread *)arg;
@@ -685,11 +714,13 @@ void *mining_opencl_thread(void *arg)
       add_nonces_processed(ctx, opencl_reporting_device, global_work_size);
       nonces_processed_for_job += global_work_size;
 
-      if (result.nonce != 0 && compare_target(result.hash, target, DOMAIN_HASH_SIZE) <= 0)
+      uint8_t cpu_hash[DOMAIN_HASH_SIZE];
+      if (result.nonce != 0 && compare_target(result.hash, target, DOMAIN_HASH_SIZE) <= 0 &&
+          gpu_hit_recheck(ctx, &state, result.nonce, result.hash, target, cpu_hash, resource->device_name))
       {
         if (ctx->config->debug == 1)
           printf("Submitting solution for job %s\n", current_job_id);
-        submit_mining_solution(ctx->worker, current_job_id, result.nonce, result.hash, ms, ctx, reporting_index);
+        submit_mining_solution(ctx->worker, current_job_id, result.nonce, cpu_hash, ms, ctx, reporting_index);
         // Keep mining this job from the next nonce range.
       }
       global_work_size = mining_autotune_batch(global_work_size, local_work_size, GPU_MAX_WORK_ITEMS,
@@ -806,24 +837,14 @@ void *mining_cuda_thread(void *arg)
       add_nonces_processed(ctx, cuda_reporting_device, batch);
       nonces_processed_for_job += batch;
 
-      if (result.nonce != 0 && compare_target(result.hash, target, DOMAIN_HASH_SIZE) <= 0)
+      uint8_t cpu_result[DOMAIN_HASH_SIZE];
+      if (result.nonce != 0 && compare_target(result.hash, target, DOMAIN_HASH_SIZE) <= 0 &&
+          gpu_hit_recheck(ctx, &state, result.nonce, result.hash, target, cpu_result, resource->device_name))
       {
-        uint8_t cpu_result[DOMAIN_HASH_SIZE];
-        state.Nonce = result.nonce;
-        CalculateProofOfWorkValue(&state, cpu_result);
-        if (memcmp(cpu_result, result.hash, DOMAIN_HASH_SIZE) != 0)
-        {
-          printf("Warning: Mismatch between CPU and GPU result for nonce %" PRIu64 "\n", result.nonce);
-          print_hex("CPU Result", cpu_result, DOMAIN_HASH_SIZE);
-          print_hex("GPU Result", result.hash, DOMAIN_HASH_SIZE);
-        }
-        else
-        {
-          if (ctx->config->debug == 1)
-            printf("Submitting solution for job %s\n", current_job_id);
-          submit_mining_solution(ctx->worker, current_job_id, result.nonce, result.hash, ms, ctx, reporting_index);
-          // Keep mining this job from the next nonce range.
-        }
+        if (ctx->config->debug == 1)
+          printf("Submitting solution for job %s\n", current_job_id);
+        submit_mining_solution(ctx->worker, current_job_id, result.nonce, cpu_result, ms, ctx, reporting_index);
+        // Keep mining this job from the next nonce range.
       }
 
       resource->optimal_grid_size = (size_t)mining_autotune_batch(resource->optimal_grid_size, 1, max_grid,
@@ -883,7 +904,7 @@ int start_mining_threads(StratumContext *ctx, MiningState *ms)
     }
   }
   /* GPU (OpenCL) threads: supported for hoohash, hoohashv2 and pepepow.
-   * CUDA is not supported for pepepow and hoohashv2. */
+   * CUDA: hoohash and pepepow (not hoohashv2). */
   if (ctx->config->disable_gpu == false)
   {
     if (ctx->config->disable_opencl == false)
@@ -931,6 +952,9 @@ int start_mining_threads(StratumContext *ctx, MiningState *ms)
       }
       if (ctx->config->debug == 1)
         printf("Starting %d CUDA threads\n", ms->num_cuda_threads);
+      void *(*cuda_thread_fn)(void *) = mining_cuda_thread;
+      if (algorithm_is_pepepow(ctx->config->algorithm))
+        cuda_thread_fn = mining_cuda_thread_pepepow;
       for (int i = 0; i < ms->num_cuda_threads; i++)
       {
         MiningThread *mt = malloc(sizeof(MiningThread));
@@ -941,7 +965,7 @@ int start_mining_threads(StratumContext *ctx, MiningState *ms)
         }
         mt->threadIndex = i;
         mt->ctx = ctx;
-        if (pthread_create(&ms->mining_cuda_threads[i], NULL, mining_cuda_thread, mt))
+        if (pthread_create(&ms->mining_cuda_threads[i], NULL, cuda_thread_fn, mt))
         {
           printf("start_mining_threads: Failed to create thread %d\n", i);
           free(mt);
@@ -977,6 +1001,9 @@ typedef struct
   double verify_seconds; /* time spent in the single-nonce check */
   char kernel_options[256]; /* OpenCL: -D options from the auto-tuner ("" = defaults) */
   unsigned nl_batch_wg;     /* OpenCL: NL_BATCH_WG argument (0 = compiled default) */
+  int approx;               /* the fast (approximate) kernel was checked */
+  int approx_seen;          /* GPU hashes compared with the CPU (approx mode) */
+  int approx_wrong;         /* ... of which differed (approx mode; within the budget) */
   char error[512];
 } BenchResult;
 
@@ -1017,7 +1044,30 @@ typedef struct
   int verify_count; /* nonces to check one by one (--benchmark-verify) */
   int pepepow;      /* Pepepow_hash kernel (32-bit nonces) instead of Hoohash_hash */
   int v2;           /* Hoohash v2: HoohashV2_hash kernel, CalculateProofOfWorkValueV2 reference */
+  int approx;       /* fast kernel: a few wrong hashes are expected (see bench_approx_budget) */
 } BenchDevice;
+
+/*
+ * The fast kernels get about 1 hash in 6000 wrong (tools/fastmath/model.c on
+ * 2e6 hashes: 0.017%). In approx mode a wrong hash is counted instead of
+ * failing the check, and the run fails if more than 3 + 1 per 1000 compared
+ * hashes are wrong (4096 single nonces: ~0.7 expected, 7 allowed; a bug that
+ * breaks 1% of hashes gives ~40). Checks that need one particular hash (the
+ * lane check) pick a nonce the GPU computes right first.
+ */
+static int bench_approx_budget(const BenchResult *res)
+{
+  return 3 + res->approx_seen / 1000;
+}
+
+/* A GPU hash that differs from the CPU's: 1 if that is tolerated (approx mode, counted). */
+static int bench_approx_tolerate(const BenchDevice *d, BenchResult *res)
+{
+  if (!d->approx)
+    return 0;
+  res->approx_wrong++;
+  return res->approx_wrong <= bench_approx_budget(res) || res->approx_seen < 1000;
+}
 
 /* PEPEPOW nonces are 32 bits: test ranges are moved below 2^28, so a launch
  * never wraps and nonce 0 ("nothing found") is never in one. */
@@ -1057,7 +1107,9 @@ static int bench_launch(BenchDevice *d, BenchJob *j, uint8_t *target, uint64_t s
   if (d->cuda)
   {
     CudaResult r = {0};
-    int err = run_cuda_hoohash_kernel(d->cuda, j->s.PrevHeader, target, j->s.mat, (long long)j->s.Timestamp, start, &r);
+    int err = d->pepepow ? run_cuda_pepepow_kernel(d->cuda, j->header, target, j->s.mat, start, &r)
+                         : run_cuda_hoohash_kernel(d->cuda, j->s.PrevHeader, target, j->s.mat,
+                                                   (long long)j->s.Timestamp, start, &r);
     uint64_t block = d->cuda->optimal_block_size > 0 ? d->cuda->optimal_block_size : 1;
     *items = (uint64_t)d->cuda->optimal_grid_size * block;
     *nonce = r.nonce;
@@ -1099,6 +1151,9 @@ static int bench_check(BenchDevice *d, const char *what, BenchJob *job, uint8_t 
     return 0;
   }
   bench_cpu_hash(d, job, nonce, cpu_hash);
+  res->approx_seen++;
+  if (memcmp(cpu_hash, gpu_hash, DOMAIN_HASH_SIZE) != 0 && bench_approx_tolerate(d, res))
+    return 1; /* a wrong hash of the fast kernel; its CPU hash need not meet the target */
   if (memcmp(cpu_hash, gpu_hash, DOMAIN_HASH_SIZE) != 0)
   {
     snprintf(res->error, sizeof(res->error), "%s: hash mismatch at nonce %" PRIu64 " (GPU results would be rejected)", what, nonce);
@@ -1126,7 +1181,9 @@ static int bench_launch_one(BenchDevice *d, BenchJob *j, uint8_t *easy, uint64_t
     d->cuda->optimal_grid_size = 1;
     d->cuda->optimal_block_size = 1;
     CudaResult r = {0};
-    int err = run_cuda_hoohash_kernel(d->cuda, j->s.PrevHeader, easy, j->s.mat, (long long)j->s.Timestamp, nonce, &r);
+    int err = d->pepepow ? run_cuda_pepepow_kernel(d->cuda, j->header, easy, j->s.mat, nonce, &r)
+                         : run_cuda_hoohash_kernel(d->cuda, j->s.PrevHeader, easy, j->s.mat,
+                                                   (long long)j->s.Timestamp, nonce, &r);
     d->cuda->optimal_grid_size = grid;
     d->cuda->optimal_block_size = block;
     *found = r.nonce;
@@ -1191,6 +1248,12 @@ static int benchmark_verify_each(BenchDevice *d, BenchResult *res)
       }
       bench_cpu_hash(d, &state, nonce, cpu_hash);
       done++;
+      res->approx_seen++;
+      if (found == nonce && memcmp(cpu_hash, gpu_hash, DOMAIN_HASH_SIZE) != 0 && d->approx)
+      {
+        res->approx_wrong++; /* judged against the budget at the end */
+        continue;
+      }
       if (found != nonce || memcmp(cpu_hash, gpu_hash, DOMAIN_HASH_SIZE) != 0)
       {
         if (wrong < 3)
@@ -1210,6 +1273,13 @@ static int benchmark_verify_each(BenchDevice *d, BenchResult *res)
     }
   }
   res->verify_seconds = (mining_now_ms() - start) / 1000.0;
+  if (wrong == 0 && d->approx && res->approx_wrong > bench_approx_budget(res))
+  {
+    snprintf(res->error, sizeof(res->error),
+             "%d of %d hashes compared with the CPU are wrong, more than the fast kernel's budget of %d",
+             res->approx_wrong, res->approx_seen, bench_approx_budget(res));
+    return 0;
+  }
   if (wrong > 0)
   {
     snprintf(res->error, sizeof(res->error), "%d of %d nonces checked one by one are wrong (first: nonce %" PRIu64 ", job %d)",
@@ -1274,6 +1344,21 @@ static int bench_verify_lanes(BenchDevice *d, int job, uint64_t base, uint64_t s
     {
       m = base + best;
       found = 1;
+      if (d->approx)
+      {
+        /* The fast kernel must compute m itself right, or every lane fails. */
+        uint8_t easy[DOMAIN_HASH_SIZE], one[DOMAIN_HASH_SIZE];
+        uint64_t got = 0;
+        memset(easy, 0xFF, sizeof(easy));
+        if (bench_launch_one(d, &state, easy, m, &got, one) == 0 && got == m &&
+            memcmp(one, cpu[best], DOMAIN_HASH_SIZE) != 0)
+        {
+          res->approx_seen++;
+          res->approx_wrong++;
+          found = 0;
+          base += span; /* try the next range */
+        }
+      }
     }
     else
       base = base + best - span / 2; /* centre the range on the minimum and look again */
@@ -1431,7 +1516,11 @@ static void benchmark_print_rate(const BenchResult *res)
 
 static void benchmark_report_verify(const BenchResult *res)
 {
-  if (res->verified)
+  if (res->verified && res->approx)
+    printf("  [ OK ] %s: fast kernel, %d of %d GPU hashes differ from the CPU reference (budget %d; %d checks, "
+           "single-nonce check %.1f s)\n",
+           res->name, res->approx_wrong, res->approx_seen, bench_approx_budget(res), res->checks, res->verify_seconds);
+  else if (res->verified)
     printf("  [ OK ] %s: GPU hashes match the CPU reference (%d checks, single-nonce check %.1f s)\n", res->name, res->checks,
            res->verify_seconds);
   else
@@ -1513,7 +1602,8 @@ static int benchmark_opencl(StratumContext *ctx, OpenCLResources *resource, int 
            resource->tune_options[0] ? ", " : "", resource->nl_batch_wg);
   BenchDevice d = {resource, resource->max_work_group_size > 0 ? resource->max_work_group_size : 64, NULL,
                    ctx->config->benchmark_verify, algorithm_is_pepepow(ctx->config->algorithm),
-                   algorithm_is_hoohash_v2(ctx->config->algorithm)};
+                   algorithm_is_hoohash_v2(ctx->config->algorithm), resource->hoohash_fast};
+  res->approx = d.approx;
 
   res->verified = benchmark_verify(&d, res);
   benchmark_report_verify(res);
@@ -1534,7 +1624,9 @@ static int benchmark_cuda(StratumContext *ctx, CudaResources *resource, int seco
   res->backend = "cuda";
   res->bus = (int)resource->pci_bus_id;
   snprintf(res->name, sizeof(res->name), "CUDA %s (bus %u)", resource->device_name, resource->pci_bus_id);
-  BenchDevice d = {NULL, 0, resource, ctx->config->benchmark_verify};
+  BenchDevice d = {NULL, 0, resource, ctx->config->benchmark_verify, algorithm_is_pepepow(ctx->config->algorithm), 0,
+                   resource->hoohash_fast};
+  res->approx = d.approx;
 
   res->verified = benchmark_verify(&d, res);
   benchmark_report_verify(res);
@@ -1662,6 +1754,12 @@ static void benchmark_write_json(StratumContext *ctx, const char *path, int seco
     json_object_object_add(d, "verified", r->verified < 0 ? NULL : json_object_new_boolean(r->verified));
     json_object_object_add(d, "checks", json_object_new_int(r->checks));
     json_object_object_add(d, "verify_seconds", json_object_new_double(r->verify_seconds));
+    if (r->approx)
+    {
+      json_object_object_add(d, "fast_kernel", json_object_new_boolean(1));
+      json_object_object_add(d, "hashes_compared", json_object_new_int(r->approx_seen));
+      json_object_object_add(d, "hashes_wrong", json_object_new_int(r->approx_wrong));
+    }
     json_object_object_add(d, "hashes", json_object_new_int64((int64_t)r->hashes));
     json_object_object_add(d, "seconds", json_object_new_double(r->seconds));
     json_object_object_add(d, "hashrate", json_object_new_double(r->hashrate));
@@ -1920,7 +2018,7 @@ static int tune_build(StratumContext *ctx, OpenCLResources *r, TuneCand *c)
 static int tune_verify_quick(OpenCLResources *r, TuneCand *c, char *error, size_t error_size)
 {
   tune_put(r, c, 0);
-  BenchDevice d = {r, c->local, NULL, TUNE_QUICK_SINGLE, tune_pepepow, tune_v2};
+  BenchDevice d = {r, c->local, NULL, TUNE_QUICK_SINGLE, tune_pepepow, tune_v2, r->hoohash_fast};
   BenchResult res;
   memset(&res, 0, sizeof(res));
   snprintf(res.name, sizeof(res.name), "%s (%s)", r->device_name, c->label);
@@ -2441,7 +2539,7 @@ void opencl_autotune_hoohash(StratumContext *ctx, OpenCLResources *r, const char
   /* 6. Full verification of the winner (as --benchmark does). */
   tune_put(r, win, win_batch);
   BenchDevice d = {r, r->max_work_group_size, NULL, cfg->benchmark_verify > 0 ? cfg->benchmark_verify : 4096,
-                   tune_pepepow, tune_v2};
+                   tune_pepepow, tune_v2, r->hoohash_fast};
   BenchResult res;
   memset(&res, 0, sizeof(res));
   snprintf(res.name, sizeof(res.name), "%s (tuned)", r->device_name);

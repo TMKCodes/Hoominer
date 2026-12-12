@@ -474,7 +474,7 @@ OpenCLResources *initalize_all_opencl_gpus(StratumContext *ctx, cl_uint *device_
 
   /*
    * Skip NVIDIA OpenCL devices only when CUDA mining is actually in play.
-   * For PEPEPOW and Hoohash v2 there is no CUDA backend, so excluding NVIDIA
+   * For Hoohash v2 there is no CUDA backend, so excluding NVIDIA
    * here would wrongly disable GPU mining on NVIDIA-only rigs.
    */
   const bool skip_nvidia_opencl =
@@ -739,11 +739,16 @@ static int append_build_option(char *buf, size_t size, const char *option)
  *                   are GCN and CDNA). The compiler defines no target macro.
  *   HOOHASH_WG_MAX  work-group path size: 1024 on RDNA, 256 elsewhere, halved
  *                   until its LDS fits the device.
+ *   HOOHASH_FAST=1  Hoohash_hash and Pepepow_hash (both the v1.1.0 matrix
+ *                   step), unless --hoohash-exact: the fixed-point
+ *                   matrix step (approximate; hits are re-checked on the CPU).
+ *                   Sets resource->hoohash_fast, which selects the cl_uint
+ *                   linear-term table in upload_matrix_if_changed().
  * Sets resource->wg_limit, the largest local size the host will launch (the
  * kernel's HOOHASH_WG_LIMIT if the user sets it, else HOOHASH_WG_MAX).
  * Returns 0 if the options do not fit the buffer.
  */
-static int hoohash_build_options(OpenCLResources *resource, const char *kernel_name, char *opts, size_t size)
+static int hoohash_build_options(OpenCLResources *resource, const char *kernel_name, int fast, char *opts, size_t size)
 {
   long v;
   int rdna;
@@ -756,6 +761,18 @@ static int hoohash_build_options(OpenCLResources *resource, const char *kernel_n
   if (strcmp(kernel_name, "HoohashV2_hash") == 0 && !opencl_build_option_define(opts, "HOOHASH_V2", &v) &&
       !append_build_option(opts, size, "-DHOOHASH_V2=1"))
     return 0;
+  resource->hoohash_fast = 0;
+  if (strcmp(kernel_name, "Hoohash_hash") == 0 || strcmp(kernel_name, "Pepepow_hash") == 0)
+  {
+    if (opencl_build_option_define(opts, "HOOHASH_FAST", &v))
+      resource->hoohash_fast = v != 0;
+    else if (fast)
+    {
+      if (!append_build_option(opts, size, "-DHOOHASH_FAST=1"))
+        return 0;
+      resource->hoohash_fast = 1;
+    }
+  }
   if (opencl_build_option_define(opts, "HOOHASH_RDNA", &v))
     rdna = v != 0;
   else
@@ -784,8 +801,10 @@ static int hoohash_build_options(OpenCLResources *resource, const char *kernel_n
   if (opencl_build_option_define(opts, "HOOHASH_WG_LIMIT", &v) && v > 0)
     resource->wg_limit = (size_t)v;
   if (!resource->quiet_build)
-    printf("%s for %s: %s settings, work-group path up to %zu work items%s%s\n", kernel_name, resource->device_name,
-           rdna ? "RDNA" : "generic", wg_max, resource->tune_options[0] ? ", tuned: " : "", resource->tune_options);
+    printf("%s for %s: %s settings, work-group path up to %zu work items, %s matrix step%s%s\n", kernel_name,
+           resource->device_name, rdna ? "RDNA" : "generic", wg_max,
+           resource->hoohash_fast ? "fast (fixed-point)" : "exact (FP64)", resource->tune_options[0] ? ", tuned: " : "",
+           resource->tune_options);
   return 1;
 }
 
@@ -822,16 +841,22 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
 
   /*
    * NVIDIA OpenCL compiler compatibility workaround (PEPEPOW only):
-   * Some NVIDIA OpenCL stacks reject/ignore rounding-mode and FP-contract pragmas.
-   * When the user has not explicitly provided build options, strip those pragmas
-   * from the kernel source to improve compilation success.
+   * SELECT_ROUNDING_MODE is an OpenCL 1.0 pragma (removed in 1.1); round to
+   * nearest even is the default anyway, so it is stripped when the user has
+   * not provided build options.
+   *
+   * "#pragma OPENCL FP_CONTRACT OFF" must stay: without it the NVIDIA compiler
+   * fuses mat * hashMod * v + nonceMod into an FMA, which rounds once instead
+   * of twice. The argument of sin / cos / exp is then off by an ulp (up to
+   * 2^57 in magnitude, so the result is unrelated), and every hash with a
+   * nonzero nonceMod (the nonce's top byte) differs from the pool's (issue #3:
+   * "Invalid share" for all nonces but those ending in 00).
    */
   if (is_nvidia && ctx->config->algorithm && strcmp(ctx->config->algorithm, "pepepow") == 0 &&
       ctx->config->build_options == NULL)
   {
     const char *needles[] = {
         "#pragma OPENCL SELECT_ROUNDING_MODE",
-        "#pragma OPENCL FP_CONTRACT",
     };
 
     char *filtered = malloc(source_len + 1);
@@ -983,12 +1008,14 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
   /* Matrix-step tuning options (see hoohash_build_options): all kernels use
    * the same work-group path. */
   resource->wg_limit = 0;
+  resource->hoohash_fast = 0;
   if (strcmp(kernel_name, "Hoohash_hash") == 0 || strcmp(kernel_name, "Pepepow_hash") == 0 ||
       strcmp(kernel_name, "HoohashV2_hash") == 0)
   {
     if (!build_options_ptr)
       build_options[0] = '\0';
-    if (!hoohash_build_options(resource, kernel_name, build_options, sizeof(build_options)))
+    if (!hoohash_build_options(resource, kernel_name, !ctx->config->hoohash_exact, build_options,
+                               sizeof(build_options)))
     {
       fprintf(stderr, "Build options too long for %s\n", resource->device_name);
       clReleaseProgram(resource->program);
@@ -996,6 +1023,8 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
       return CL_INVALID_BUILD_OPTIONS;
     }
     build_options_ptr = build_options;
+    /* The table's type follows hoohash_fast: upload it again for this build. */
+    resource->cache_matrix_valid = 0;
   }
 
   err = clBuildProgram(resource->program, 1, &resource->device, build_options_ptr, NULL, NULL);
@@ -1228,6 +1257,9 @@ static cl_int write_if_changed(OpenCLResources *resource, cl_mem buf, void *cach
  * right). Plain IEEE double multiplies on the host round exactly like the
  * reference, so the hash is unchanged. The kernel's linear step is then one
  * table load and one add, with no fp64 multiply.
+ * The HOOHASH_FAST kernel reads the same terms in units of 2^-22, rounded to
+ * nearest, mod 2^32 (cl_uint; hf_linear_term in algorithms/GPU/hoohash_fast.h),
+ * from the same buffer (half its size). The padding row is zero as well.
  */
 #define HOOHASH_DIVIDER 0.0001
 static cl_int upload_matrix_if_changed(OpenCLResources *resource, double matrix[64][64])
@@ -1240,12 +1272,21 @@ static cl_int upload_matrix_if_changed(OpenCLResources *resource, double matrix[
   {
     double scaled = resource->cache_matrix[k] * HOOHASH_DIVIDER;
     for (int v = 0; v < 16; v++)
-      resource->cache_matrix_scaled[16 * k + v] = scaled * (double)v;
+    {
+      double term = scaled * (double)v;
+      resource->cache_matrix_scaled[16 * k + v] = term;
+      /* term * 2^22 < 2^33 (term <= 1500): exact scaling, then round. */
+      resource->cache_matrix_fixed[16 * k + v] = (cl_uint)(uint64_t)(term * 4194304.0 + 0.5);
+    }
   }
   cl_int err = clEnqueueWriteBuffer(resource->queue, resource->matrix_buf, CL_FALSE, 0,
                                     sizeof(resource->cache_matrix), resource->cache_matrix, 0, NULL, NULL);
-  err |= clEnqueueWriteBuffer(resource->queue, resource->matrix_scaled_buf, CL_FALSE, 0,
-                              sizeof(resource->cache_matrix_scaled), resource->cache_matrix_scaled, 0, NULL, NULL);
+  if (resource->hoohash_fast)
+    err |= clEnqueueWriteBuffer(resource->queue, resource->matrix_scaled_buf, CL_FALSE, 0,
+                                sizeof(resource->cache_matrix_fixed), resource->cache_matrix_fixed, 0, NULL, NULL);
+  else
+    err |= clEnqueueWriteBuffer(resource->queue, resource->matrix_scaled_buf, CL_FALSE, 0,
+                                sizeof(resource->cache_matrix_scaled), resource->cache_matrix_scaled, 0, NULL, NULL);
   resource->cache_matrix_valid = (err == CL_SUCCESS);
   return err;
 }

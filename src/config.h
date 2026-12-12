@@ -57,6 +57,7 @@ struct HoominerConfig
   int benchmark_verify;  // --benchmark-verify: nonces checked one by one against the CPU per GPU
   char *opencl_kernel_path; // --opencl-kernel: load the OpenCL kernel source from this file instead of the embedded copy
   int gpu_autotune;         // --gpu-autotune: GPU_AUTOTUNE_OFF / _AUTO (cached) / _FORCE
+  bool hoohash_exact;       // --hoohash-exact: GPU Hoohash v1.1.0 in exact FP64 instead of the fast fixed-point step
   char *gpu_tune_file;      // --gpu-tune-file: auto-tuner cache (default: hoominer-tune.json next to the executable)
   int failback_minutes;     // --failback: return to the first pool after this long on a backup (0 = off)
   int cpu_priority;         // --cpu-priority: CPU_PRIORITY_* for the CPU mining threads
@@ -87,10 +88,10 @@ static inline bool algorithm_is_pepepow(const char *algorithm)
   return algorithm && strcmp(algorithm, "pepepow") == 0;
 }
 
-/* The algorithm has a CUDA kernel (hoohash only). */
+/* The algorithm has a CUDA kernel (hoohash and pepepow). */
 static inline bool algorithm_has_cuda(const char *algorithm)
 {
-  return !algorithm_is_pepepow(algorithm) && !algorithm_is_hoohash_v2(algorithm);
+  return !algorithm_is_hoohash_v2(algorithm);
 }
 
 /* OpenCL kernel of the algorithm in Hoohash.cl. */

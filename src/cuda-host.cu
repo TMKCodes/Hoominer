@@ -12,6 +12,7 @@ typedef CUresult (*CULaunchKernel_t)(CUfunction, unsigned int, unsigned int, uns
                                      unsigned int, unsigned int, unsigned int,
                                      unsigned int, cudaStream_t, void **, void **);
 typedef CUresult (*CUModuleUnload_t)(CUmodule);
+typedef CUresult (*CUOccupancyMaxActiveBlocks_t)(int *, CUfunction, int, size_t);
 
 // Global handles for dynamic loading
 void *cuda_lib_handle = NULL;
@@ -24,6 +25,9 @@ CUModuleLoadData_t p_cuModuleLoadData = NULL;
 CUModuleGetFunction_t p_cuModuleGetFunction = NULL;
 CULaunchKernel_t p_cuLaunchKernel = NULL;
 CUModuleUnload_t p_cuModuleUnload = NULL;
+// Optional: block-size choice by occupancy (a static __shared__ table limits
+// the blocks per SM).
+CUOccupancyMaxActiveBlocks_t p_cuOccupancyMaxActiveBlocksPerMultiprocessor = NULL;
 
 // Load CUDA driver library dynamically
 int load_cuda_library()
@@ -46,6 +50,8 @@ int load_cuda_library()
     p_cuModuleGetFunction = (CUModuleGetFunction_t)GetProcAddress(lib, "cuModuleGetFunction");
     p_cuLaunchKernel = (CULaunchKernel_t)GetProcAddress(lib, "cuLaunchKernel");
     p_cuModuleUnload = (CUModuleUnload_t)GetProcAddress(lib, "cuModuleUnload");
+    p_cuOccupancyMaxActiveBlocksPerMultiprocessor =
+        (CUOccupancyMaxActiveBlocks_t)GetProcAddress(lib, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
 #else
     cuda_lib_handle = dlopen("libcuda.so.1", RTLD_LAZY);
     if (!cuda_lib_handle)
@@ -64,6 +70,8 @@ int load_cuda_library()
     p_cuModuleGetFunction = (CUModuleGetFunction_t)dlsym(cuda_lib_handle, "cuModuleGetFunction");
     p_cuLaunchKernel = (CULaunchKernel_t)dlsym(cuda_lib_handle, "cuLaunchKernel");
     p_cuModuleUnload = (CUModuleUnload_t)dlsym(cuda_lib_handle, "cuModuleUnload");
+    p_cuOccupancyMaxActiveBlocksPerMultiprocessor =
+        (CUOccupancyMaxActiveBlocks_t)dlsym(cuda_lib_handle, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
 #endif
 
     if (!p_cuInit || !p_cuDeviceGetCount || !p_cuDeviceGet || !p_cuDeviceGetName ||
@@ -110,23 +118,48 @@ static void calculate_optimal_dimensions(CudaResources *resource, int work_multi
     // Start with a typical block size
     int threads_per_block = 256;
     int max_active_blocks_per_sm = 0;
+    int target_blocks_per_sm = 0;
 
-    // Estimate optimal blocks per SM
-    cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &max_active_blocks_per_sm, resource->kernel, threads_per_block, 0);
-
-    if (err != cudaSuccess)
+    // Driver occupancy (accounts for registers and static shared memory): the
+    // block size of 256, 512 or 1024 with the most resident threads per SM
+    // (the smallest on a tie). The fast Hoohash kernel's 32 KB table per block
+    // makes 256-thread blocks shared-memory bound on most GPUs.
+    if (p_cuOccupancyMaxActiveBlocksPerMultiprocessor)
     {
-        fprintf(stderr, "Occupancy calc failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
-        max_active_blocks_per_sm = 2;
+        int best_threads = 0;
+        for (int tpb = 256; tpb <= 1024 && tpb <= max_threads_per_block; tpb *= 2)
+        {
+            int blocks = 0;
+            if (p_cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, resource->kernel, tpb, 0) == CUDA_SUCCESS &&
+                blocks * tpb > best_threads)
+            {
+                best_threads = blocks * tpb;
+                threads_per_block = tpb;
+                target_blocks_per_sm = blocks;
+            }
+        }
     }
 
-    // Choose target blocks per SM
-    int target_blocks_per_sm = max_active_blocks_per_sm >= 2 ? max_active_blocks_per_sm : 2;
+    if (target_blocks_per_sm < 1)
+    {
+        threads_per_block = 256;
+        // Estimate optimal blocks per SM
+        cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &max_active_blocks_per_sm, resource->kernel, threads_per_block, 0);
 
-    // Adjust threads per block to stay within per-SM thread limit
-    int max_possible_threads = max_threads_per_sm / target_blocks_per_sm;
-    threads_per_block = (threads_per_block > max_possible_threads) ? max_possible_threads : threads_per_block;
+        if (err != cudaSuccess)
+        {
+            fprintf(stderr, "Occupancy calc failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
+            max_active_blocks_per_sm = 2;
+        }
+
+        // Choose target blocks per SM
+        target_blocks_per_sm = max_active_blocks_per_sm >= 2 ? max_active_blocks_per_sm : 2;
+
+        // Adjust threads per block to stay within per-SM thread limit
+        int max_possible_threads = max_threads_per_sm / target_blocks_per_sm;
+        threads_per_block = (threads_per_block > max_possible_threads) ? max_possible_threads : threads_per_block;
+    }
     threads_per_block = (threads_per_block / warp_size) * warp_size;
 
     // Clamp to device limits
@@ -284,7 +317,7 @@ CudaResources *initialize_all_cuda_gpus(unsigned int *device_count, int selected
             continue;
         }
 
-        err = cudaMalloc(&res[devices_found].previous_header, DOMAIN_HASH_SIZE);
+        err = cudaMalloc(&res[devices_found].previous_header, CUDA_HEADER_BYTES);
         if (err != cudaSuccess)
         {
             fprintf(stderr, "Device %u (PCI-BUS-ID: %u) previous_header allocation failed: %s\n",
@@ -466,6 +499,13 @@ bool load_cuda_kernel_binary(CudaResources *resource, const char *cubin_filename
     return true;
 }
 
+bool cuda_module_has_function(CudaResources *resource, const char *name)
+{
+    CUfunction f = NULL;
+    return resource && resource->module && p_cuModuleGetFunction &&
+           p_cuModuleGetFunction(&f, resource->module, name) == CUDA_SUCCESS && f;
+}
+
 // Upload `size` bytes only if they differ from what the device already holds.
 // The copy is made from the resource-owned cache, which stays valid until the
 // stream is synchronized at the end of the launch.
@@ -483,68 +523,23 @@ static cudaError_t copy_if_changed(CudaResources *resource, void *device_ptr, vo
 static void invalidate_cuda_input_cache(CudaResources *resource)
 {
     resource->cache_header_valid = 0;
+    resource->cache_header80_valid = 0;
     resource->cache_timestamp_valid = 0;
     resource->cache_target_valid = 0;
     resource->cache_matrix_valid = 0;
 }
 
-cudaError_t run_cuda_hoohash_kernel(CudaResources *resource, unsigned char *previous_header, unsigned char *target, double matrix[64][64],
-                                    int64_t timestamp, uint64_t start_nonce, CudaResult *result)
+// Clears the result, launches resource->kernel with args, copies the result
+// back and waits for the stream.
+static cudaError_t cuda_launch_and_wait(CudaResources *resource, void **args, CudaResult *result)
 {
     cudaError_t err;
-
-    if (!resource || !previous_header || !target || !matrix || !result)
-    {
-        fprintf(stderr, "Invalid input pointers for %s\n", resource ? resource->device_name : "unknown");
-        return cudaErrorInvalidValue;
-    }
-
-    if (!cuda_lib_handle)
-    {
-        fprintf(stderr, "CUDA library not loaded for %s\n", resource->device_name);
-        return cudaErrorInitializationError;
-    }
-
-    err = cudaSetDevice(resource->device_id);
-    if (err != cudaSuccess)
-    {
-        fprintf(stderr, "Set device failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
-        return err;
-    }
-
-    err = copy_if_changed(resource, resource->previous_header, resource->cache_header,
-                          previous_header, DOMAIN_HASH_SIZE, &resource->cache_header_valid);
-    if (err == cudaSuccess)
-        err = copy_if_changed(resource, resource->timestamp, &resource->cache_timestamp,
-                              &timestamp, sizeof(int64_t), &resource->cache_timestamp_valid);
-    if (err == cudaSuccess)
-        err = copy_if_changed(resource, resource->matrix, resource->cache_matrix,
-                              matrix, sizeof(resource->cache_matrix), &resource->cache_matrix_valid);
-    if (err == cudaSuccess)
-        err = copy_if_changed(resource, resource->target, resource->cache_target,
-                              target, DOMAIN_HASH_SIZE, &resource->cache_target_valid);
-    if (err != cudaSuccess)
-    {
-        fprintf(stderr, "Input upload failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
-        invalidate_cuda_input_cache(resource);
-        return err;
-    }
-
     err = cudaMemsetAsync(resource->result, 0, sizeof(CudaResult), resource->stream);
     if (err != cudaSuccess)
     {
         fprintf(stderr, "Result buffer initialization failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
         return err;
     }
-
-    void *args[] = {
-        &start_nonce,
-        &resource->previous_header,
-        &resource->timestamp,
-        &resource->matrix,
-        &resource->target,
-        &resource->result,
-        &resource->nonces_processed};
 
     CUresult cu_err = p_cuLaunchKernel(resource->kernel,
                                        resource->optimal_grid_size, 1, 1,
@@ -585,6 +580,109 @@ cudaError_t run_cuda_hoohash_kernel(CudaResources *resource, unsigned char *prev
     }
 
     return cudaSuccess;
+}
+
+cudaError_t run_cuda_pepepow_kernel(CudaResources *resource, const unsigned char header[CUDA_HEADER_BYTES],
+                                    unsigned char *target, double matrix[64][64], uint64_t start_nonce,
+                                    CudaResult *result)
+{
+    cudaError_t err;
+
+    if (!resource || !header || !target || !matrix || !result)
+    {
+        fprintf(stderr, "Invalid input pointers for %s\n", resource ? resource->device_name : "unknown");
+        return cudaErrorInvalidValue;
+    }
+    if (!cuda_lib_handle)
+    {
+        fprintf(stderr, "CUDA library not loaded for %s\n", resource->device_name);
+        return cudaErrorInitializationError;
+    }
+    err = cudaSetDevice(resource->device_id);
+    if (err != cudaSuccess)
+    {
+        fprintf(stderr, "Set device failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
+        return err;
+    }
+
+    resource->cache_header_valid = 0; // the header buffer now holds the PEPEPOW header
+    err = copy_if_changed(resource, resource->previous_header, resource->cache_header80,
+                          header, CUDA_HEADER_BYTES, &resource->cache_header80_valid);
+    if (err == cudaSuccess)
+        err = copy_if_changed(resource, resource->matrix, resource->cache_matrix,
+                              matrix, sizeof(resource->cache_matrix), &resource->cache_matrix_valid);
+    if (err == cudaSuccess)
+        err = copy_if_changed(resource, resource->target, resource->cache_target,
+                              target, DOMAIN_HASH_SIZE, &resource->cache_target_valid);
+    if (err != cudaSuccess)
+    {
+        fprintf(stderr, "Input upload failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
+        invalidate_cuda_input_cache(resource);
+        return err;
+    }
+
+    // Pepepow_hash(start_nonce, header, matrix, target, result)
+    void *args[] = {
+        &start_nonce,
+        &resource->previous_header,
+        &resource->matrix,
+        &resource->target,
+        &resource->result};
+    return cuda_launch_and_wait(resource, args, result);
+}
+
+cudaError_t run_cuda_hoohash_kernel(CudaResources *resource, unsigned char *previous_header, unsigned char *target, double matrix[64][64],
+                                    int64_t timestamp, uint64_t start_nonce, CudaResult *result)
+{
+    cudaError_t err;
+
+    if (!resource || !previous_header || !target || !matrix || !result)
+    {
+        fprintf(stderr, "Invalid input pointers for %s\n", resource ? resource->device_name : "unknown");
+        return cudaErrorInvalidValue;
+    }
+
+    if (!cuda_lib_handle)
+    {
+        fprintf(stderr, "CUDA library not loaded for %s\n", resource->device_name);
+        return cudaErrorInitializationError;
+    }
+
+    err = cudaSetDevice(resource->device_id);
+    if (err != cudaSuccess)
+    {
+        fprintf(stderr, "Set device failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
+        return err;
+    }
+
+    resource->cache_header80_valid = 0; // the header buffer now holds Hoohash's header
+    err = copy_if_changed(resource, resource->previous_header, resource->cache_header,
+                          previous_header, DOMAIN_HASH_SIZE, &resource->cache_header_valid);
+    if (err == cudaSuccess)
+        err = copy_if_changed(resource, resource->timestamp, &resource->cache_timestamp,
+                              &timestamp, sizeof(int64_t), &resource->cache_timestamp_valid);
+    if (err == cudaSuccess)
+        err = copy_if_changed(resource, resource->matrix, resource->cache_matrix,
+                              matrix, sizeof(resource->cache_matrix), &resource->cache_matrix_valid);
+    if (err == cudaSuccess)
+        err = copy_if_changed(resource, resource->target, resource->cache_target,
+                              target, DOMAIN_HASH_SIZE, &resource->cache_target_valid);
+    if (err != cudaSuccess)
+    {
+        fprintf(stderr, "Input upload failed for %s: %s\n", resource->device_name, cudaGetErrorString(err));
+        invalidate_cuda_input_cache(resource);
+        return err;
+    }
+
+    void *args[] = {
+        &start_nonce,
+        &resource->previous_header,
+        &resource->timestamp,
+        &resource->matrix,
+        &resource->target,
+        &resource->result,
+        &resource->nonces_processed};
+    return cuda_launch_and_wait(resource, args, result);
 }
 
 void cleanup_cuda_resources(CudaResources *resource)

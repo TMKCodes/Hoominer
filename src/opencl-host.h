@@ -55,6 +55,7 @@ struct OpenCLResources
   char tune_options[256]; /* -D options added to the build (before the host defaults, so they win) */
   cl_uint nl_batch_wg;    /* kernel argument 8; 0 = the kernel's compiled NL_BATCH_WG */
   cl_uint kernel_num_args; /* kernels from older .cl files have no argument 8 */
+  int hoohash_fast;       /* built with HOOHASH_FAST=1: approximate step, cl_uint linear-term table */
   int quiet_build;        /* suppress per-build messages (auto-tuner) */
   size_t preferred_multiple;
   size_t max_global_work_size;
@@ -79,6 +80,8 @@ struct OpenCLResources
   /* [k][v] = (matrix[k] * 0.0001) * v, plus one zero row read (never used) by
    * the Hoohash kernel's prefetch after the last step. */
   double cache_matrix_scaled[64 * 64 * 16 + 16];
+  /* HOOHASH_FAST kernel: the same terms in units of 2^-22, rounded, mod 2^32. */
+  cl_uint cache_matrix_fixed[64 * 64 * 16 + 16];
   int cache_matrix_valid;
 };
 

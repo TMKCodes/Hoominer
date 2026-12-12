@@ -22,6 +22,9 @@ mat = (rng.integers(0, 2**32, 4096).astype(np.float64) / 4294967295.0 * 1e6)
 # Linear-term table, as the host builds it: tab[16k + v] = (mat[k] * 1e-4) * v.
 ms = ((mat * 0.0001)[:, None] * np.arange(16)[None, :]).ravel()
 ms = np.concatenate([ms, np.zeros(16)])  # host padding row (see opencl-host.h)
+if "HOOHASH_FAST=1" in opts:
+    # Fast kernel: the same terms in units of 2^-22, rounded, mod 2^32 (uint).
+    ms = np.floor(ms * 4194304.0 + 0.5).astype(np.uint64).astype(np.uint32)
 hdr = rng.integers(0, 256, 32).astype(np.uint8)
 ts = np.array([1700000000000], dtype=np.int64)
 tgt = np.zeros(32, np.uint8)

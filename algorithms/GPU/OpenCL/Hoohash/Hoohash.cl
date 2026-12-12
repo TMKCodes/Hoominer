@@ -13,6 +13,20 @@
 #define HOOHASH_V2 0
 #endif
 
+// HOOHASH_FAST=1 (v1.1.0 only; the host adds it for Hoohash_hash and
+// Pepepow_hash unless --hoohash-exact) computes the matrix step in fixed point instead of FP64
+// where the result does not need FP64 (see "Fast matrix step" below). It is
+// approximate: about 1 hash in 6000 differs from the reference, and the host
+// re-checks every hit on the CPU. The linear-term table is then uint
+// (units of 2^-22) instead of double.
+#ifndef HOOHASH_FAST
+#define HOOHASH_FAST 0
+#endif
+#if HOOHASH_V2
+#undef HOOHASH_FAST
+#define HOOHASH_FAST 0
+#endif
+
 #define BLAKE3_VERSION_STRING "1.8.2"
 #define BLAKE3_KEY_LEN 32
 #define BLAKE3_OUT_LEN 32
@@ -1060,6 +1074,218 @@ inline bool hoohash_nl_needed23(double x) {
 // row-sum bound below (< 2^23) valid.
 double ForComplex(double forComplex) { return ComplexNonLinear(forComplex); }
 
+#if HOOHASH_FAST
+// ---- Fast matrix step (fixed point) ----
+// The same arithmetic as algorithms/GPU/hoohash_fast.h (CUDA and the CPU model
+// tools/fastmath/model.c, which measures the error rate); keep them in step.
+// Per hash, row i adds 64 terms to product[i] (0 <= product < 2^23), and
+// product[i] reaches the result only through TransformFactor(product) <= 0.02,
+// i.e. (product mod 1024) <= 20.48, after every step, and floor(product) mod
+// 256 at the row end. So the row sum is p = product * 2^22 mod 2^32 (a uint
+// that wraps at 1024 by itself): the test is p <= HF_THR and the row value
+// p >> 22. The host's table holds each linear term (mat * 0.0001) * v in
+// units of 2^-22, rounded.
+// The nonlinear term keeps the reference's FP64 for the input, t1 / t2, the
+// branch and the argument a (chaotic: one ulp of a changes sin(a)); then a *
+// 2/pi mod 4 is exact in integers, sin + cos = sqrt(2) sin(a + pi/4) and
+// sin^2 = (1 - cos 2a) / 2 are one fixed-point polynomial each, exp is a
+// polynomial for 2^w, and 1 / sqrt(|a| + 1) is an fp32 rsqrt for |a| >= 2^40
+// (the term is then < 0.02), the reference's FP64 below that.
+// CPU model, 2e6 random hashes: 0.017% differ from the reference.
+#define HF_FRAC_BITS 22
+#define HF_THR 85899345u // floor(20.48 * 2^22)
+
+// Bits of 2/pi after 3 zero words.
+__constant uint HF_2PI_BITS[8] = {0u, 0u, 0u, 0xA2F9836Eu, 0x4E441529u, 0xFC2757D1u, 0xF534DDC0u, 0xDB629599u};
+// sin(pi/2 t) = t P(t^2), cos(pi/2 t) = C(t^2), |t| <= 1/2, scaled by
+// sqrt(2) log2(e) (MED) or -1/2 (INT); coefficients 0, 1 in Q61, 2..5 in Q31.
+#define HF_MED_S0 7389910001098968064L
+#define HF_MED_S1 -3038978677915912704L
+#define HF_MED_S2 349170497
+#define HF_MED_S3 -20512935
+#define HF_MED_S4 702906
+#define HF_MED_S5 -15569
+#define HF_MED_C0 4704562822716394496L
+#define HF_MED_C1 -5804021742459899904L
+#define HF_MED_C2 1111444209
+#define HF_MED_C3 -91412566
+#define HF_MED_C4 4027275
+#define HF_MED_C5 -108883
+#define HF_INT_S0 -1811004864519230976L
+#define HF_INT_S1 744745899213588224L
+#define HF_INT_S2 -85569306
+#define HF_INT_S3 5026993
+#define HF_INT_S4 -172257
+#define HF_INT_S5 3815
+#define HF_INT_C0 -1152921504606780288L
+#define HF_INT_C1 1422359894478705920L
+#define HF_INT_C2 -272375559
+#define HF_INT_C3 22401978
+#define HF_INT_C4 -986942
+#define HF_INT_C5 26683
+// 2^w = 1 + w L(w), |w| <= 1/2: L0 in Q62, L1..L7 in Q31.
+#define HF_EXP_L0 3196577161246549504L
+#define HF_EXP_L1 515882496
+#define HF_EXP_L2 119194167
+#define HF_EXP_L3 20654774
+#define HF_EXP_L4 2863338
+#define HF_EXP_L5 330795
+#define HF_EXP_L6 32876
+#define HF_EXP_L7 2830
+
+// floor(g * u / 2^32), 0 <= u < 2^31.
+inline long hf_mul64u31(long g, uint u) {
+  return (long)(int)(g >> 32) * (long)(int)u + (long)mul_hi((uint)g, u);
+}
+// floor(v * t / 2^32), signed t.
+inline long hf_mul64s32(long v, int t) {
+  uint vl = (uint)v;
+  long lo = (long)mul_hi(vl, (uint)t) - (t < 0 ? (long)vl : 0L);
+  return (long)(int)(v >> 32) * (long)t + lo;
+}
+
+// (a * 2/pi mod 4) * 2^62 mod 2^64 for |a| < 2^59 (bits ab): the 96 bits of
+// 2/pi at weights 2^-(e-1) .. 2^-(e+94) (e = E - 1075) times the mantissa,
+// bits 32..95 of the product; error < 2^-41 in a * 2/pi. |a| < 2^-42: 0.
+inline ulong hf_reduce(ulong ab) {
+  uint E = (uint)(ab >> 52) & 0x7FFu;
+  ulong m = (ab & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
+  uint p = E - 981u, w = p >> 5, s = 32u - (p & 31u);
+  w = E < 981u ? 0u : w; // in bounds; the result is replaced below
+  uint b0 = HF_2PI_BITS[w], b1 = HF_2PI_BITS[w + 1], b2 = HF_2PI_BITS[w + 2], b3 = HF_2PI_BITS[w + 3];
+  uint c2 = (uint)(upsample(b0, b1) >> s);
+  uint c1 = (uint)(upsample(b1, b2) >> s);
+  uint c0 = (uint)(upsample(b2, b3) >> s);
+  uint m1 = (uint)(m >> 32), m0 = (uint)m;
+  ulong Q = (ulong)mul_hi(m0, c0) + (ulong)m0 * c1 + (ulong)m1 * c0 + ((ulong)(m0 * c2 + m1 * c1) << 32);
+  Q = (ab >> 63) ? 0ul - Q : Q;
+  return E < 981u ? 0ul : Q;
+}
+
+// scale * sin(pi/2 y) in Q61, y = Q 2^-62 mod 4; scale sqrt(2) log2(e) (med)
+// or -1/2. Coefficients are selected per lane, so Medium and Intermediate
+// lanes share one code path.
+inline long hf_sinq(ulong Q, bool med) {
+  uint qd = (uint)((Q + 0x2000000000000000ul) >> 62);
+  long f = (long)(Q - ((ulong)qd << 62));
+  int t = (int)(f >> 30);
+  uint at = t < 0 ? 0u - (uint)t : (uint)t;
+  uint tau = mul_hi(at, at);
+  bool c = (qd & 1u) != 0u;
+  int a5 = med ? (c ? HF_MED_C5 : HF_MED_S5) : (c ? HF_INT_C5 : HF_INT_S5);
+  int a4 = med ? (c ? HF_MED_C4 : HF_MED_S4) : (c ? HF_INT_C4 : HF_INT_S4);
+  int a3 = med ? (c ? HF_MED_C3 : HF_MED_S3) : (c ? HF_INT_C3 : HF_INT_S3);
+  int a2 = med ? (c ? HF_MED_C2 : HF_MED_S2) : (c ? HF_INT_C2 : HF_INT_S2);
+  long a1 = med ? (c ? HF_MED_C1 : HF_MED_S1) : (c ? HF_INT_C1 : HF_INT_S1);
+  long a0 = med ? (c ? HF_MED_C0 : HF_MED_S0) : (c ? HF_INT_C0 : HF_INT_S0);
+  int h = a4 + mul_hi(a5, (int)tau);
+  h = a3 + mul_hi(h, (int)tau);
+  h = a2 + mul_hi(h, (int)tau);
+  long g = a1 + (((long)h * (long)(int)tau) >> 2);
+  long v = a0 + hf_mul64u31(g, tau);
+  v = c ? v : hf_mul64s32(v, t);
+  return (qd & 2u) ? -v : v;
+}
+
+// 2^z in Q60 for z in Q61, |z| <= 2.05.
+inline ulong hf_exp2_q61(long z) {
+  int n = (int)((z + 0x1000000000000000L) >> 61);
+  int w = (int)((z - ((long)n << 61)) >> 29);
+  int h = HF_EXP_L6 + mul_hi(HF_EXP_L7, w);
+  h = HF_EXP_L5 + mul_hi(h, w);
+  h = HF_EXP_L4 + mul_hi(h, w);
+  h = HF_EXP_L3 + mul_hi(h, w);
+  h = HF_EXP_L2 + mul_hi(h, w);
+  h = HF_EXP_L1 + mul_hi(h, w);
+  long L = HF_EXP_L0 + (((long)h * (long)w) >> 1);
+  ulong e = (ulong)(0x4000000000000000L + hf_mul64s32(L, w));
+  return e >> (uint)(2 - n);
+}
+
+// round(F 2^-60 * M 2^22) mod 2^32, M < 2^15.
+inline uint hf_term(ulong F, uint M) {
+  ulong hi = (ulong)(uint)(F >> 32) * M;
+  ulong lo = (ulong)(uint)F * M + 0x2000000000ul;
+  return (uint)((hi + (lo >> 32)) >> 6);
+}
+
+// ForComplex(x) * v * 1234 in units of 2^-22 (mod 2^32), v = 1..15. t1, t2,
+// a and the argument as in ComplexNonLinear above (exact).
+uint hf_forcomplex_term(double x, uint v) {
+  double y = x * COMPLEX_TRANSFORM_MULTIPLIER;
+  ulong yb = as_ulong(y);
+  int sh = (int)((yb >> 52) & 0x7FFul) - 1023 + 9;
+  ulong m = (yb & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
+  ulong P = sh < 64 ? m << (uint)sh : 0ul;
+  ulong Qt = P << 1;
+  uint q2 = (uint)(Qt >> 62);
+  ulong frac = Qt >> 12;
+  ulong inc = (Qt >> 11) & ((Qt & 0x7FFul) != 0ul ? 1ul : frac) & 1ul;
+  double a = as_double(0x3FF0000000000000ul + frac + inc);
+  bool one33 = P < 0x547AE147AE147C00ul;
+  bool one66 = P < 0xA8F5C28F5C28F800ul;
+  if (sh < 0) {
+    a = 1.0 + y * 0.25;
+    q2 = 0u;
+    one33 = true;
+    one66 = true;
+  }
+  double arg;
+  if (q2 < 2u) {
+    arg = x + as_double(as_ulong(a) | ((ulong)q2 << 63)); // x + a or x - a
+  } else if (q2 == 2u) {
+    arg = x * a;
+  } else {
+    arg = HOOHASH_DIV_XA(x, a);
+  }
+  uint M = v * 1234u;
+  ulong ab = as_ulong(arg);
+  ulong F;
+  if (one66) {
+    // Medium: exp(sin + cos) = 2^(log2(e) sqrt(2) sin(a + pi/4)), y + 1/2.
+    // Intermediate: sin^2 = 1/2 + (-cos(2a) / 2), 2y + 1.
+    ulong Q = hf_reduce(ab);
+    ulong Qin = one33 ? Q + 0x2000000000000000ul : (Q << 1) + 0x4000000000000000ul;
+    long s = hf_sinq(Qin, one33);
+    if (one33) {
+      F = hf_exp2_q61(s);
+    } else {
+      long s2 = 0x1000000000000000L + s;
+      F = s2 > 0 ? (ulong)s2 >> 1 : 0ul;
+      // arg == PI / 2 || arg == 3 * PI / 2 (the reference returns 0)
+      if (ab == as_ulong(PI / 2) || ab == as_ulong(3 * PI / 2))
+        F = 0ul;
+    }
+    return hf_term(F, M);
+  }
+  ulong aa = ab & 0x7FFFFFFFFFFFFFFFul;
+  if (aa >= 0x4270000000000000ul) { // |a| >= 2^40
+    float d = as_float((uint)(aa >> 29) - (896u << 23)); // |a| truncated to fp32
+    return (uint)(native_rsqrt(d) * ((float)M * 4194304.0f) + 0.5f);
+  }
+  double r = HOOHASH_RSQRT1(arg);
+  return (uint)(ulong)(r * (double)M * 4194304.0 + 0.5);
+}
+
+typedef uint hq_acc_t; // row sum, units of 2^-22 mod 2^32
+typedef uint hq_tab_t; // linear-term table entry
+#define HQ_ACC0 0u
+#define HQ_NL(a) ((a) <= HF_THR)
+#define HQ_ROWP(a) ((a) >> HF_FRAC_BITS)
+// Byte offset of table entry 16 k + v from K = k << 7.
+#define HQ_TAB_OFF(K, v) (((K) >> 1) | ((v) << 2))
+// A queue entry's term (the eval stage stores the uint in the double's bits).
+#define HQ_ENT_TERM(e) ((uint)as_ulong(e))
+#else
+typedef double hq_acc_t;
+typedef double hq_tab_t;
+#define HQ_ACC0 0.0
+#define HQ_NL(a) hoohash_nl_needed23(a)
+#define HQ_ROWP(a) HQ_ROW_VALUE(as_uint2(a).y, as_uint2(a).x)
+#define HQ_TAB_OFF(K, v) ((K) | ((v) << 3))
+#define HQ_ENT_TERM(e) (e)
+#endif
+
 ulong rotl(const ulong x, int k) { return (x << k) | (x >> (64 - k)); }
 
 ulong xoshiro256_next(__global ulong4 *s) {
@@ -1203,8 +1429,91 @@ inline void hoohash_advance(uint *k, double *acc, ulong *prev, ulong *s0,
 //          The host allocates one more row (16 doubles, zero) after it, so the
 //          work-group loop may prefetch "step 4096" without a bound check.
 // batch:   linear steps per round (NL_BATCH, >= 1).
+#if HOOHASH_FAST
+// Fast version (see "Fast matrix step"): the same schedule, fixed-point sums.
 void HoohashMatrixMultiplication(__global const double *restrict mat,
-                                 __global const double *restrict mat_tab,
+                                 __global const hq_tab_t *restrict mat_tab,
+                                 const uchar *hashBytes, uchar *output,
+                                 ulong nonce, const uint batch) {
+  __private uchar result[32];
+  uint H[8];
+  for (int i = 0; i < 8; i++) {
+    H[i] = ((uint)hashBytes[i * 4] << 24) | ((uint)hashBytes[i * 4 + 1] << 16) |
+           ((uint)hashBytes[i * 4 + 2] << 8) | (uint)hashBytes[i * 4 + 3];
+  }
+  double hashMod =
+      (double)(H[0] ^ H[1] ^ H[2] ^ H[3] ^ H[4] ^ H[5] ^ H[6] ^ H[7]);
+  double nonceMod = (nonce & 0xFF);
+  ulong words[4];
+  for (int q = 0; q < 4; q++) {
+    ulong w = 0;
+    for (int b = 0; b < 8; b++) {
+      w = (w << 8) | (ulong)hashBytes[q * 8 + b];
+    }
+    words[q] = w;
+  }
+  ulong w0 = words[0], w1 = words[1], w2 = words[2], w3 = words[3];
+
+  ulong s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  uint prev = 0;
+  uint acc = 0u; // product[k >> 6] * 2^22 mod 2^32
+  bool nl = true;
+  uint k = 0;
+  while (k < HOOHASH_STEPS) {
+    for (uint it = 0; it < batch && k < HOOHASH_STEPS; it++) {
+      uint nib = hoohash_nibble(k, w0, w1, w2, w3);
+      // v == 0 nonlinear steps add +0, the table's entry for v = 0.
+      if (nl && nib != 0u)
+        break;
+      acc += mat_tab[16u * k + nib];
+      nl = HQ_NL(acc);
+      if ((k & 63u) == 63u) {
+        uint p = HQ_ROWP(acc);
+        if (k & 64u) {
+          ulong b = (ulong)((prev + p) & 0xFFu);
+          s0 = (s0 << 8) | (s1 >> 56);
+          s1 = (s1 << 8) | (s2 >> 56);
+          s2 = (s2 << 8) | (s3 >> 56);
+          s3 = (s3 << 8) | b;
+        } else {
+          prev = p;
+        }
+        acc = 0u;
+      }
+      k++;
+    }
+    if (k < HOOHASH_STEPS && nl) {
+      uint nib = hoohash_nibble(k, w0, w1, w2, w3);
+      double input = (mat[k] * hashMod) * NIBBLE_VALUE[nib] + nonceMod;
+      acc += hf_forcomplex_term(input, nib);
+      nl = HQ_NL(acc);
+      if ((k & 63u) == 63u) {
+        uint p = HQ_ROWP(acc);
+        if (k & 64u) {
+          ulong b = (ulong)((prev + p) & 0xFFu);
+          s0 = (s0 << 8) | (s1 >> 56);
+          s1 = (s1 << 8) | (s2 >> 56);
+          s2 = (s2 << 8) | (s3 >> 56);
+          s3 = (s3 << 8) | b;
+        } else {
+          prev = p;
+        }
+        acc = 0u;
+      }
+      k++;
+    }
+  }
+  for (int i = 0; i < 8; i++) {
+    result[i] = hashBytes[i] ^ (uchar)(s0 >> (56 - 8 * i));
+    result[8 + i] = hashBytes[8 + i] ^ (uchar)(s1 >> (56 - 8 * i));
+    result[16 + i] = hashBytes[16 + i] ^ (uchar)(s2 >> (56 - 8 * i));
+    result[24 + i] = hashBytes[24 + i] ^ (uchar)(s3 >> (56 - 8 * i));
+  }
+  b3_hash32(result, output);
+}
+#else
+void HoohashMatrixMultiplication(__global const double *restrict mat,
+                                 __global const hq_tab_t *restrict mat_tab,
                                  const uchar *hashBytes, uchar *output,
                                  ulong nonce, const uint batch) {
   __private uchar result[32];
@@ -1265,6 +1574,7 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
   }
   b3_hash32(result, output);
 }
+#endif
 
 // Work-group version of the matrix step. The nonlinear step is shared by the
 // whole work-group instead of each wave: lanes that need it queue their
@@ -1357,8 +1667,7 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
   {                                                                              \
     uint K1_ = (K) + (1u << (SH));                                               \
     if ((K1_ & (63u << (SH))) == 0u) {                                           \
-      uint ahi_ = as_uint2(acc).y, alo_ = as_uint2(acc).x;                       \
-      uint p_ = HQ_ROW_VALUE(ahi_, alo_);                                        \
+      uint p_ = HQ_ROWP(acc);                                                    \
       uint ncur_ = (cur << 8) | HQ_PAIR_BYTE(prev, p_);                          \
       bool odd_ = (K1_ & (64u << (SH))) == 0u;                                   \
       cur = odd_ ? ncur_ : cur;                                                  \
@@ -1367,7 +1676,7 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
         w0 = w1; w1 = w2; w2 = w3; w3 = w4;                                      \
         w4 = w5; w5 = w6; w6 = w7; w7 = cur;                                     \
       }                                                                          \
-      acc = 0.0;                                                                 \
+      acc = HQ_ACC0;                                                             \
     }                                                                            \
     (K) = K1_;                                                                   \
   }
@@ -1453,7 +1762,7 @@ inline uint hoohash_bucket_hint(double input) {
 // Every work item of the work-group must call this (it has barriers).
 // nl_batch: linear steps between nonlinear phases (>= 1, uniform).
 void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
-                                   __global const double *restrict mat_tab,
+                                   __global const hq_tab_t *restrict mat_tab,
                                    const uchar *hashBytes, uchar *output,
                                    ulong nonce, __local hoohash_nl_queue *q,
                                    const uint nl_batch) {
@@ -1511,7 +1820,7 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
 
   uint w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
   uint cur = 0, prev = 0;
-  double acc = 0.0; // product[k >> 6]
+  hq_acc_t acc = HQ_ACC0; // product[k >> 6] (fast: * 2^22 mod 2^32)
   bool nl = true;   // TransformFactor(0.0) <= 0.02
   uint k = 0;
   uint parity = 0;
@@ -1524,7 +1833,7 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
       // The next step's nibble and table entry are loaded one step ahead, so
       // the load latency overlaps a whole step.
       uint nib = HNIB(k);
-      double t = mat_tab[16u * k + nib];
+      hq_tab_t t = mat_tab[16u * k + nib];
       // The loop runs on K = k << 7, the table byte offset 128 * k, from which
       // every per-step value is one op: the nibble's bit offset 4 * (k & 7) is
       // the low 5 bits of K >> 5 and, at 1024 items (hash words 1 KB apart),
@@ -1542,9 +1851,9 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
         uint Kn = K + 128u;
         uint nib_n = HNIB_K(Kn);
         acc += t;
-        t = *(__global const double *)((__global const uchar *)mat_tab +
-                                       (Kn | (nib_n << 3)));
-        nl = hoohash_nl_needed23(acc);
+        t = *(__global const hq_tab_t *)((__global const uchar *)mat_tab +
+                                         HQ_TAB_OFF(Kn, nib_n));
+        nl = HQ_NL(acc);
         HOOHASH_ADVANCE_WG_S(K, 7)
         nib = nib_n;
       }
@@ -1647,22 +1956,27 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
         p = HQ_SPH(j - e3);
       // The step's term, as the reference: (ForComplex(input) * v) * 1234.
       // Done here, in dense waves, instead of by the owner after the barrier.
+#if HOOHASH_FAST
+      // Fast: the term in units of 2^-22, stored in the entry's bits.
+      q->ent[p] = as_double((ulong)hf_forcomplex_term(q->ent[p], (uint)q->nb[p]));
+#else
       double v = NIBBLE_VALUE[q->nb[p]];
       double transformedInput = ForComplex(q->ent[p]);
       double scaledByVector = transformedInput * v;
       q->ent[p] = scaledByVector * multiplier;
+#endif
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (need) {
       uint r = (uint)q->u[ui];
-      acc += q->ent[r & 0xFFFu];
-      nl = hoohash_nl_needed23(acc);
+      acc += HQ_ENT_TERM(q->ent[r & 0xFFFu]);
+      nl = HQ_NL(acc);
       HOOHASH_ADVANCE_WG()
       // k is now the speculated step (k < HOOHASH_STEPS, nibble nonzero):
       // it is a nonlinear step iff nl.
       if ((r >> 31) != 0u && nl) {
-        acc += q->ent[(r >> 12) & 0xFFFu];
-        nl = hoohash_nl_needed23(acc);
+        acc += HQ_ENT_TERM(q->ent[(r >> 12) & 0xFFFu]);
+        nl = HQ_NL(acc);
         HOOHASH_ADVANCE_WG()
       }
     }
@@ -1735,7 +2049,7 @@ __kernel HOOHASH_KERNEL_ATTR void HOOHASH_KERNEL_NAME(const ulong local_size, co
                            __global long *timestamp, __global const double *matrix,
                            __global uchar *target,
                            volatile __global Result *result,
-                           __global const double *restrict matrix_scaled,
+                           __global const hq_tab_t *restrict matrix_scaled,
                            const uint nl_batch_wg) {
 #if defined(PAL)
   int nonceId = get_group_id(0) * local_size + get_local_id(0);
@@ -1804,7 +2118,7 @@ __kernel HOOHASH_KERNEL_ATTR void Pepepow_hash(const ulong local_size, const ulo
                            __global const uchar *header_template,
                            __global const double *matrix, __global uchar *target,
                            volatile __global Result *result,
-                           __global const double *restrict matrix_scaled,
+                           __global const hq_tab_t *restrict matrix_scaled,
                            const uint nl_batch_wg) {
 #if defined(PAL)
   int workId = get_group_id(0) * local_size + get_local_id(0);

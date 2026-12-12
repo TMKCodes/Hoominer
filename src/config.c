@@ -42,6 +42,7 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
   config->opencl_kernel_path = NULL;
   config->gpu_autotune = GPU_AUTOTUNE_AUTO;
   config->gpu_tune_file = NULL;
+  config->hoohash_exact = false;
   config->cpu_threads = 0;
   config->debug = false;
   config->opencl_optimization_level = 2;
@@ -124,6 +125,8 @@ void parse_args(int argc, char **argv, struct HoominerConfig *config)
         exit(1);
       }
     }
+    else if (!strcmp(argv[i], "--hoohash-exact"))
+      config->hoohash_exact = true;
     else if (!strcmp(argv[i], "--gpu-tune-file") && i + 1 < argc)
       config->gpu_tune_file = argv[++i];
     else if (!strcmp(argv[i], "--debug"))
@@ -326,6 +329,7 @@ void show_config(char **argv)
   printf("--opencl-kernel <file>\t\tLoad the OpenCL kernel source from <file> instead of the copy built into the binary.\n");
   printf("--gpu-autotune <mode>\t\tOpenCL Hoohash kernel settings per GPU: auto (default: tune once per GPU model, driver and kernel, then reuse), off (built-in defaults), force (tune again).\n");
   printf("--gpu-tune-file <file>\t\tWhere --gpu-autotune keeps its results (default: hoominer-tune.json next to the executable).\n");
+  printf("--hoohash-exact\t\t\tGPU Hoohash / PEPEPOW in exact FP64 (slower). By default the GPU kernels use a fixed-point matrix step that gets about 1 hash in 6000 wrong; every GPU hit is re-checked on the CPU before it is submitted.\n");
   printf("--gpu-ids <bus-id list>\t\t\tSelect which GPU's to use, separate bus id's with comma (if not specified all devices will be used).\n");
   printf("--opencl-o <level>\t\t\tSelect OpenCL compile time optimization level.\n");
   printf("--gpu-work-multiplier <level>\t\tMultiplier for the initial GPU batch size (OpenCL global work size / CUDA grid size).\n");

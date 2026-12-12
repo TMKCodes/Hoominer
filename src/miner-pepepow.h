@@ -58,4 +58,10 @@ void *mining_cpu_thread_pepepow(void *arg);
  */
 void *mining_opencl_thread_pepepow(void *arg);
 
+/*
+ * CUDA GPU mining thread for PEPEPOW.
+ * arg must be a heap-allocated MiningThread *.
+ */
+void *mining_cuda_thread_pepepow(void *arg);
+
 #endif /* MINER_PEPEPOW_H */

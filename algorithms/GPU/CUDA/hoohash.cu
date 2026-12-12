@@ -926,6 +926,10 @@ __device__ int compare_target(unsigned char *hash, unsigned char *target)
     return 0;
 }
 
+// Fixed-point matrix step and lean BLAKE3, shared with the CPU model
+// (tools/fastmath/model.c) that measures the fast kernel's error rate.
+#include "../hoohash_fast.h"
+
 // Nibble value as double: a constant-cache load instead of an int->fp64
 // conversion (which runs at the slow fp64 rate).
 __constant__ double NIBBLE_VALUE[16] = {0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
@@ -1008,10 +1012,7 @@ __device__ int HoohashMatrixMultiplication(const double (*__restrict__ mat)[64],
     {
         result[i] = hashBytes[i] ^ scaledValues[i];
     }
-    blake3_hasher hasher;
-    blake3_hasher_init(&hasher);
-    blake3_hasher_update(&hasher, result, DOMAIN_HASH_SIZE);
-    blake3_hasher_finalize(&hasher, output, DOMAIN_HASH_SIZE);
+    hf_b3_hash32(result, output);
     return 0;
 }
 
@@ -1024,8 +1025,8 @@ struct CudaResult
     unsigned char hash[32];
 };
 
-// CUDA kernel
-extern "C" __global__ void Hoohash_hash(
+// Exact kernel (--hoohash-exact): the reference's IEEE FP64 matrix step.
+extern "C" __global__ void Hoohash_hash_exact(
     uint64_t start_nonce,
     const unsigned char *previous_header,
     const int64_t *timestamp,
@@ -1035,20 +1036,11 @@ extern "C" __global__ void Hoohash_hash(
 {
     int nonceId = threadIdx.x + blockIdx.x * blockDim.x;
     uint64_t nonce = start_nonce + nonceId;
-    // Hash computation
-    blake3_hasher hasher;
-    blake3_hasher_init(&hasher);
-    blake3_hasher_update(&hasher, previous_header, DOMAIN_HASH_SIZE);
-
-    int64_t local_timestamp = *timestamp;
-    blake3_hasher_update(&hasher, &local_timestamp, sizeof(int64_t));
-
-    unsigned char zeroes[DOMAIN_HASH_SIZE] = {0};
-    blake3_hasher_update(&hasher, zeroes, DOMAIN_HASH_SIZE);
-    blake3_hasher_update(&hasher, &nonce, sizeof(nonce));
-
+    // First pass: BLAKE3(header || timestamp || 32 zero bytes || nonce), with
+    // the lean register BLAKE3 of hoohash_fast.h (the generic hasher's CV
+    // stack cost ~170 registers and a 4 KB stack frame).
     unsigned char first_pass[DOMAIN_HASH_SIZE];
-    blake3_hasher_finalize(&hasher, first_pass, DOMAIN_HASH_SIZE);
+    hf_b3_first_pass(previous_header, (uint64_t)*timestamp, nonce, first_pass);
 
     unsigned char final_hash[DOMAIN_HASH_SIZE];
     HoohashMatrixMultiplication(matrix, first_pass, final_hash, nonce);
@@ -1069,4 +1061,129 @@ extern "C" __global__ void Hoohash_hash(
             }
         }
     }
+}
+
+// ---- Fast kernel (default): fixed-point matrix step, ../hoohash_fast.h ----
+// Approximate: about 1 hash in 6000 differs from the reference (CPU model,
+// tools/fastmath/model.c, which runs the same hf_matrix_step), so the host
+// re-checks every hit on the CPU before it submits it. The linear steps use
+// no FP64 at all (consumer GPUs run FP64 at 1/32 - 1/64 rate); a nonlinear
+// step keeps FP64 only for its input and argument.
+
+// Linear steps per round before the threads that stopped at a nonlinear
+// step evaluate it together (see hf_matrix_step).
+#ifndef HF_NL_BATCH
+#define HF_NL_BATCH 16
+#endif
+
+extern "C" __global__ void Hoohash_hash(
+    uint64_t start_nonce,
+    const unsigned char *previous_header,
+    const int64_t *timestamp,
+    const double *__restrict__ matrix,
+    unsigned char *target,
+    CudaResult *result)
+{
+    // The block's linear-term table, from the job matrix (32 KB).
+    __shared__ hf_tab_t tab[4096];
+    for (int k = threadIdx.x; k < 4096; k += blockDim.x)
+        tab[k] = hf_tab_entry(matrix[k]);
+    __syncthreads();
+
+    int nonceId = threadIdx.x + blockIdx.x * blockDim.x;
+    uint64_t nonce = start_nonce + nonceId;
+    unsigned char first_pass[DOMAIN_HASH_SIZE];
+    hf_b3_first_pass(previous_header, (uint64_t)*timestamp, nonce, first_pass);
+
+    uint8_t mixed[DOMAIN_HASH_SIZE];
+    hf_matrix_step(matrix, tab, first_pass, nonce, HF_NL_BATCH, mixed);
+
+    unsigned char final_hash[DOMAIN_HASH_SIZE];
+    hf_b3_hash32(mixed, final_hash);
+    unsigned char reversed_hash[DOMAIN_HASH_SIZE];
+    for (int i = 0; i < DOMAIN_HASH_SIZE; i++)
+        reversed_hash[i] = final_hash[DOMAIN_HASH_SIZE - 1 - i];
+
+    if (compare_target(reversed_hash, target) <= 0)
+    {
+        if (atomicCAS((unsigned long long *)&result->nonce, 0ULL, (unsigned long long)nonce) == 0)
+        {
+            for (int i = 0; i < 32; i++)
+                result->hash[i] = final_hash[i];
+        }
+    }
+}
+
+// ---- PEPEPOW: the v1.1.0 matrix step on BLAKE3 of the 80-byte block header ----
+// Same as Pepepow_hash in Hoohash.cl: the 32-bit nonce is written big-endian at
+// offset 76; the matrix step's nonce is LE32 of those bytes (the CPU miner's
+// le32dec of the BE-stored nonce); final_hash is compared without reversal and
+// stored byte-reversed, so the host's compare_target() sees final_hash[0] first.
+__device__ __forceinline__ void pepepow_first_pass(const unsigned char *header_template, uint32_t nonce32,
+                                                   uint8_t first_pass[DOMAIN_HASH_SIZE], uint64_t *nonce_val)
+{
+    uint8_t header[80];
+    for (int i = 0; i < 76; i++)
+        header[i] = header_template[i];
+    header[76] = (uint8_t)(nonce32 >> 24);
+    header[77] = (uint8_t)(nonce32 >> 16);
+    header[78] = (uint8_t)(nonce32 >> 8);
+    header[79] = (uint8_t)nonce32;
+    hf_b3_hash80(header, first_pass);
+    *nonce_val = (uint64_t)__byte_perm(nonce32, 0, 0x0123); // byte swap
+}
+
+__device__ __forceinline__ void pepepow_report(const uint8_t final_hash[DOMAIN_HASH_SIZE], unsigned char *target,
+                                               uint32_t nonce32, CudaResult *result)
+{
+    if (compare_target((unsigned char *)final_hash, target) <= 0)
+    {
+        if (atomicCAS((unsigned long long *)&result->nonce, 0ULL, (unsigned long long)nonce32) == 0)
+        {
+            for (int i = 0; i < 32; i++)
+                result->hash[i] = final_hash[DOMAIN_HASH_SIZE - 1 - i];
+        }
+    }
+}
+
+// Fast kernel (default), as Hoohash_hash.
+extern "C" __global__ void Pepepow_hash(
+    uint64_t start_nonce,
+    const unsigned char *header_template,
+    const double *__restrict__ matrix,
+    unsigned char *target,
+    CudaResult *result)
+{
+    __shared__ hf_tab_t tab[4096];
+    for (int k = threadIdx.x; k < 4096; k += blockDim.x)
+        tab[k] = hf_tab_entry(matrix[k]);
+    __syncthreads();
+
+    uint32_t nonce32 = (uint32_t)(start_nonce + (uint64_t)(threadIdx.x + blockIdx.x * blockDim.x));
+    uint8_t first_pass[DOMAIN_HASH_SIZE];
+    uint64_t nonce_val;
+    pepepow_first_pass(header_template, nonce32, first_pass, &nonce_val);
+
+    uint8_t mixed[DOMAIN_HASH_SIZE], final_hash[DOMAIN_HASH_SIZE];
+    hf_matrix_step(matrix, tab, first_pass, nonce_val, HF_NL_BATCH, mixed);
+    hf_b3_hash32(mixed, final_hash);
+    pepepow_report(final_hash, target, nonce32, result);
+}
+
+// Exact kernel (--hoohash-exact), as Hoohash_hash_exact.
+extern "C" __global__ void Pepepow_hash_exact(
+    uint64_t start_nonce,
+    const unsigned char *header_template,
+    const double (*__restrict__ matrix)[64],
+    unsigned char *target,
+    CudaResult *result)
+{
+    uint32_t nonce32 = (uint32_t)(start_nonce + (uint64_t)(threadIdx.x + blockIdx.x * blockDim.x));
+    uint8_t first_pass[DOMAIN_HASH_SIZE];
+    uint64_t nonce_val;
+    pepepow_first_pass(header_template, nonce32, first_pass, &nonce_val);
+
+    uint8_t final_hash[DOMAIN_HASH_SIZE];
+    HoohashMatrixMultiplication(matrix, first_pass, final_hash, nonce_val);
+    pepepow_report(final_hash, target, nonce32, result);
 }

@@ -482,6 +482,37 @@ void cleanup(int sig)
  *      compatible within a major version, e.g. sm_86 runs on sm_89),
  *   3. cubins/hoohash.ptx, JIT-compiled by the driver (any newer GPU).
  */
+/*
+ * The CUDA image has two kernels per algorithm: <name> (Hoohash_hash or
+ * Pepepow_hash), the fast fixed-point matrix step (approximate, about 1 hash
+ * in 6000 wrong; every hit is re-checked on the CPU), and <name>_exact, the
+ * exact FP64 step (--hoohash-exact). Images built before the fast step have
+ * only Hoohash_hash, which is exact, and no Pepepow kernels.
+ */
+static const char *cuda_kernel_name(StratumContext *ctx)
+{
+  return algorithm_is_pepepow(ctx->config->algorithm) ? "Pepepow_hash" : "Hoohash_hash";
+}
+
+static bool load_cuda_hoohash(StratumContext *ctx, CudaResources *resource, const char *path)
+{
+  const char *name = cuda_kernel_name(ctx);
+  char exact[64];
+  snprintf(exact, sizeof(exact), "%s_exact", name);
+  if (ctx->config->hoohash_exact &&
+      load_cuda_kernel_binary(resource, path, exact, ctx->config->gpu_work_multiplier))
+  {
+    resource->hoohash_fast = 0;
+    return true;
+  }
+  if (!load_cuda_kernel_binary(resource, path, name, ctx->config->gpu_work_multiplier))
+    return false;
+  // Here <name>_exact is absent or not asked for, so <name> is the fast
+  // kernel exactly when the image also carries the exact one.
+  resource->hoohash_fast = cuda_module_has_function(resource, exact);
+  return true;
+}
+
 static bool load_best_cuda_kernel(StratumContext *ctx, CudaResources *resource, const char *exe_dir)
 {
   const int major = resource->device_prop.major;
@@ -497,9 +528,10 @@ static bool load_best_cuda_kernel(StratumContext *ctx, CudaResources *resource, 
     fclose(f);
     if (m != minor)
       printf("No cubin for sm_%d%d, trying compatible sm_%d%d\n", major, minor, major, m);
-    if (load_cuda_kernel_binary(resource, path, "Hoohash_hash", ctx->config->gpu_work_multiplier))
+    if (load_cuda_hoohash(ctx, resource, path))
     {
-      printf("Loaded CUDA Hoohash kernel %s for %s\n", path, resource->device_name);
+      printf("Loaded CUDA %s kernel %s for %s (%s)\n", cuda_kernel_name(ctx), path, resource->device_name,
+             resource->hoohash_fast ? "fast" : "exact");
       return true;
     }
   }
@@ -510,9 +542,10 @@ static bool load_best_cuda_kernel(StratumContext *ctx, CudaResources *resource, 
   {
     fclose(f);
     printf("JIT-compiling CUDA kernel from %s for sm_%d%d (first start can take a while)\n", path, major, minor);
-    if (load_cuda_kernel_binary(resource, path, "Hoohash_hash", ctx->config->gpu_work_multiplier))
+    if (load_cuda_hoohash(ctx, resource, path))
     {
-      printf("Loaded CUDA Hoohash kernel %s for %s\n", path, resource->device_name);
+      printf("Loaded CUDA %s kernel %s for %s (%s)\n", cuda_kernel_name(ctx), path, resource->device_name,
+             resource->hoohash_fast ? "fast" : "exact");
       return true;
     }
   }
@@ -564,14 +597,14 @@ int initialize_mining(StratumContext *ctx, const char *username, const char *alg
         ctx->opencl_device_count = kept;
       }
     }
-    /* CUDA is not supported for PEPEPOW and Hoohash v2. */
+    /* CUDA is not supported for Hoohash v2. */
     if (ctx->config->disable_cuda == false && algorithm_has_cuda(algorithm))
     {
       ctx->cuda_resources = initialize_all_cuda_gpus(&ctx->cuda_device_count, ctx->config->selected_gpus, ctx->config->selected_gpus_num);
       if (ctx->cuda_resources != NULL && ctx->config->list_gpus == false)
       {
         printf("CUDA devices found: %d\n", ctx->cuda_device_count);
-        if (strcmp(algorithm, "hoohash") == 0)
+        if (strcmp(algorithm, "hoohash") == 0 || algorithm_is_pepepow(algorithm))
         {
           unsigned int kept = 0;
           for (unsigned int i = 0; i < ctx->cuda_device_count; i++)

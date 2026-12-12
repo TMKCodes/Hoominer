@@ -767,9 +767,38 @@ void *mining_opencl_thread_pepepow(void *arg)
 
       if (result.nonce != 0)
       {
-        if (compare_target(result.hash, local_target, DOMAIN_HASH_SIZE) <= 0)
+        uint32_t winning_nonce = (uint32_t)result.nonce;
+        /* Recheck on the CPU before submitting: a kernel miscompiled for a
+         * driver (e.g. fp64 contraction on NVIDIA, issue #3) would otherwise
+         * flood the pool with invalid shares. One hash per share is cheap.
+         * The fast (fixed-point) kernel gets about 1 hash in 6000 wrong by
+         * design: then the CPU's hash decides, and a miss only loses the nonce. */
+        uint8_t cpu_hash[DOMAIN_HASH_SIZE];
+        pepepow_hash_cpu(mat, hdr_template, winning_nonce, cpu_hash);
+        const int differs = memcmp(cpu_hash, result.hash, DOMAIN_HASH_SIZE) != 0;
+        const int fast = ctx->opencl_resources[thread_index].hoohash_fast;
+        if (differs && !fast)
         {
-          uint32_t winning_nonce = (uint32_t)result.nonce;
+          fprintf(stderr, "PEPEPOW device %d: GPU hash differs from the CPU reference for nonce 0x%08x; "
+                          "share not submitted\n", thread_index, winning_nonce);
+          print_hex("CPU Result", cpu_hash, DOMAIN_HASH_SIZE);
+          print_hex("GPU Result", result.hash, DOMAIN_HASH_SIZE);
+        }
+        else if (compare_target(cpu_hash, local_target, DOMAIN_HASH_SIZE) > 0)
+        {
+          static volatile long rejected = 0;
+          long n = ++rejected; /* statistics only; a lost update is harmless */
+          if (ctx->config->debug == 1 || !differs)
+          {
+            /* Equal hashes that miss the target mean the GPU's target test is wrong. */
+            printf("PEPEPOW device %d: GPU hit nonce 0x%08x not confirmed by the CPU, not submitted (%ld so far)\n",
+                   thread_index, winning_nonce, n);
+            print_hex("CPU Result", cpu_hash, DOMAIN_HASH_SIZE);
+            print_hex("GPU Result", result.hash, DOMAIN_HASH_SIZE);
+          }
+        }
+        else
+        {
           if (ctx->config->debug == 1)
             printf("PEPEPOW GPU solution found: job=%s nonce=0x%08x\n",
                    current_job_id, winning_nonce);
@@ -785,6 +814,177 @@ void *mining_opencl_thread_pepepow(void *arg)
       global_work_size = mining_autotune_batch(global_work_size, local_work_size,
                                                (uint64_t)1 << 28, launch_ms,
                                                ctx->config->gpu_batch_ms);
+      mining_throttle_step(ctx, &throttle, ctx->config->gpu_intensity, 0.0);
+    }
+  }
+
+  free(current_job_id);
+  return NULL;
+}
+
+/* ---------------------------------------------------------------------------
+ * mining_cuda_thread_pepepow
+ *
+ * CUDA GPU mining thread for PEPEPOW: the OpenCL thread above with the CUDA
+ * kernel (Pepepow_hash, or Pepepow_hash_exact with --hoohash-exact). The
+ * device owns its own slice of the 32-bit nonce space.
+ * -------------------------------------------------------------------------*/
+void *mining_cuda_thread_pepepow(void *arg)
+{
+  MiningThread *mt    = (MiningThread *)arg;
+  StratumContext *ctx = mt->ctx;
+  const int thread_index = mt->threadIndex;
+  free(mt);
+
+  MiningState *ms = ctx->ms;
+  char *current_job_id = NULL;
+  if (!ctx->cuda_resources || thread_index >= (int)ctx->cuda_device_count)
+  {
+    fprintf(stderr, "PEPEPOW CUDA: invalid thread index %d\n", thread_index);
+    return NULL;
+  }
+  CudaResources *resource = &ctx->cuda_resources[thread_index];
+  cudaSetDevice(resource->device_id);
+  const uint64_t block_size = resource->optimal_block_size > 0 ? resource->optimal_block_size : 1;
+  /* Stay well inside the 32-bit nonce space per device. */
+  uint64_t max_grid = ((uint64_t)1 << 28) / block_size;
+  if (max_grid > (uint64_t)resource->device_prop.maxGridSize[0])
+    max_grid = (uint64_t)resource->device_prop.maxGridSize[0];
+  if (max_grid < 1)
+    max_grid = 1;
+  if (resource->optimal_grid_size > max_grid)
+    resource->optimal_grid_size = (size_t)max_grid;
+
+  uint8_t local_target[DOMAIN_HASH_SIZE];
+  unsigned int target_gen = 0;
+  NonceRegion region = {0};
+  int have_region = 0;
+  uint64_t pos = 0;
+
+  int reporting_index = ctx->cpu_device_count + ctx->opencl_device_count + thread_index;
+  if (reporting_index >= ctx->hd->device_count || !ctx->hd->devices || !ctx->hd->devices[reporting_index])
+  {
+    fprintf(stderr, "PEPEPOW CUDA reporting index %d exceeds device count %d\n",
+            reporting_index, ctx->hd->device_count);
+    return NULL;
+  }
+  ReportingDevice *cuda_reporting_device = ctx->hd->devices[reporting_index];
+  MiningThrottle throttle;
+  mining_throttle_restart(&throttle);
+
+  while (ctx->running)
+  {
+    /* Fetch the latest job from the queue. */
+    QueuedJob current_job = {0};
+    unsigned int job_gen = 0;
+    pthread_mutex_lock(&ms->job_queue.queue_mutex);
+    job_gen = ms->job_generation;
+    int job_available = (ms->job_queue.head != ms->job_queue.tail);
+    if (job_available)
+    {
+      int tail_idx = (ms->job_queue.tail - 1 + JOB_QUEUE_SIZE) % JOB_QUEUE_SIZE;
+      current_job = ms->job_queue.jobs[tail_idx];
+      if (current_job_id == NULL ||
+          strcmp(current_job_id, current_job.job_id) != 0)
+      {
+        free(current_job_id);
+        current_job_id = strdup(current_job.job_id);
+        if (!current_job_id)
+        {
+          pthread_mutex_unlock(&ms->job_queue.queue_mutex);
+          fprintf(stderr, "PEPEPOW CUDA: memory allocation failed for job_id\n");
+          sleep_ms(100);
+          continue;
+        }
+      }
+      job_available = current_job.running && !current_job.completed;
+    }
+    pthread_mutex_unlock(&ms->job_queue.queue_mutex);
+
+    if (!job_available || !pepepow_snapshot_target(ms, current_job.block_target, local_target, &target_gen))
+    {
+      sleep_ms(100);
+      continue;
+    }
+
+    /* Snapshot job data. */
+    double mat[64][64];
+    uint8_t hdr_template[PEPEPOW_HEADER_SIZE];
+    uint8_t job_ntime[4];
+    uint8_t job_extranonce2[16];
+    int job_extranonce2_len;
+
+    memcpy(mat, current_job.matrix, sizeof(double) * 64 * 64);
+    memcpy(hdr_template, current_job.pepepow_header, PEPEPOW_HEADER_SIZE);
+    memcpy(job_ntime, current_job.ntime, 4);
+    job_extranonce2_len = current_job.extranonce2_len;
+    if (job_extranonce2_len > (int)sizeof(job_extranonce2))
+      job_extranonce2_len = (int)sizeof(job_extranonce2);
+    memcpy(job_extranonce2, current_job.extranonce2, job_extranonce2_len);
+
+    mining_nonce_follow(&region, &have_region, &pos, mining_nonce_region32(ctx, reporting_index), 0);
+    mining_throttle_restart(&throttle);
+
+    while (ctx->running && ms->job_generation == job_gen)
+    {
+      if (ms->target_generation != target_gen)
+        pepepow_snapshot_target(ms, current_job.block_target, local_target, &target_gen);
+
+      const uint64_t batch = (uint64_t)resource->optimal_grid_size * block_size;
+      uint32_t start_nonce32 = (uint32_t)mining_nonce_take(&region, &pos, batch);
+      CudaResult result = {0};
+      double launch_start = mining_now_ms();
+      cudaError_t status = run_cuda_pepepow_kernel(resource, hdr_template, local_target, mat,
+                                                   (uint64_t)start_nonce32, &result);
+      double launch_ms = mining_now_ms() - launch_start;
+      if (status != cudaSuccess)
+      {
+        fprintf(stderr, "PEPEPOW CUDA device %d: kernel execution failed: %d\n", thread_index, (int)status);
+        break;
+      }
+
+      pthread_mutex_lock(&ctx->hd->hashrate_mutex);
+      cuda_reporting_device->nonces_processed += batch;
+      pthread_mutex_unlock(&ctx->hd->hashrate_mutex);
+
+      if (result.nonce != 0)
+      {
+        uint32_t winning_nonce = (uint32_t)result.nonce;
+        /* Recheck on the CPU before submitting (see the OpenCL thread). */
+        uint8_t cpu_hash[DOMAIN_HASH_SIZE];
+        pepepow_hash_cpu(mat, hdr_template, winning_nonce, cpu_hash);
+        const int differs = memcmp(cpu_hash, result.hash, DOMAIN_HASH_SIZE) != 0;
+        if (differs && !resource->hoohash_fast)
+        {
+          fprintf(stderr, "PEPEPOW CUDA device %d: GPU hash differs from the CPU reference for nonce 0x%08x; "
+                          "share not submitted\n", thread_index, winning_nonce);
+          print_hex("CPU Result", cpu_hash, DOMAIN_HASH_SIZE);
+          print_hex("GPU Result", result.hash, DOMAIN_HASH_SIZE);
+        }
+        else if (compare_target(cpu_hash, local_target, DOMAIN_HASH_SIZE) > 0)
+        {
+          static volatile long rejected = 0;
+          long n = ++rejected; /* statistics only; a lost update is harmless */
+          if (ctx->config->debug == 1 || !differs)
+          {
+            printf("PEPEPOW CUDA device %d: GPU hit nonce 0x%08x not confirmed by the CPU, not submitted (%ld so far)\n",
+                   thread_index, winning_nonce, n);
+            print_hex("CPU Result", cpu_hash, DOMAIN_HASH_SIZE);
+            print_hex("GPU Result", result.hash, DOMAIN_HASH_SIZE);
+          }
+        }
+        else
+        {
+          if (ctx->config->debug == 1)
+            printf("PEPEPOW CUDA solution found: job=%s nonce=0x%08x\n", current_job_id, winning_nonce);
+          submit_pepepow_solution(ctx->worker, current_job_id,
+                                  winning_nonce, job_extranonce2, job_extranonce2_len,
+                                  job_ntime, ms, ctx, reporting_index);
+        }
+      }
+
+      resource->optimal_grid_size = (size_t)mining_autotune_batch(resource->optimal_grid_size, 1, max_grid,
+                                                                  launch_ms, ctx->config->gpu_batch_ms);
       mining_throttle_step(ctx, &throttle, ctx->config->gpu_intensity, 0.0);
     }
   }

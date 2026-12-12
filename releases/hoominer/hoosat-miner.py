@@ -65,7 +65,7 @@ WORKER_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 
 CHART_WINDOWS = {"5 minutes": 300, "15 minutes": 900, "1 hour": 3600, "6 hours": HISTORY_SECONDS}
 AUTOTUNE_MODES = ("auto", "off", "force")
-NO_CUDA_ALGORITHMS = ("pepepow", "hoohashv2")  # --algorithm values without a CUDA kernel
+NO_CUDA_ALGORITHMS = ("hoohashv2",)  # --algorithm values without a CUDA kernel
 CPU_PRIORITIES = ("normal", "below-normal", "low", "idle")
 INTENSITY_STEP = 5                # slider granularity, percent
 INTENSITY_APPLY_DELAY_MS = 400    # wait for the slider to settle before telling the miner
@@ -96,6 +96,7 @@ DEFAULT_SETTINGS = {
     "gpu_tune_file": "",
     "opencl_reset_interval": 0,
     "disable_opencl_cache": False,
+    "hoohash_exact": False,
     "opencl_build_options": "",
     "opencl_kernel": "",
     "api_enabled": True,
@@ -335,6 +336,8 @@ def build_command(miner_exe: str, s: dict, mode: str = "mining", bench_json: str
             cmd.extend(["--opencl-reset-interval", str(s["opencl_reset_interval"])])
         if s["disable_opencl_cache"]:
             cmd.append("--disable-opencl-cache")
+        if s["hoohash_exact"] and s["algorithm"] in ("hoohash", "pepepow") and mode != "list":
+            cmd.append("--hoohash-exact")
         if s["opencl_build_options"]:
             cmd.extend(["--opencl-build-options", s["opencl_build_options"]])
         if s["opencl_kernel"]:
@@ -791,7 +794,7 @@ class MinerGUI:
         algo.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         self._reg(ttk.Radiobutton(algo, text="Hoohash (Hoosat)", variable=self.v["algorithm"],
                                   value="hoohash")).grid(row=0, column=0, sticky="w", padx=(0, 20))
-        self._reg(ttk.Radiobutton(algo, text="Pepepow (OpenCL and CPU only)", variable=self.v["algorithm"],
+        self._reg(ttk.Radiobutton(algo, text="Pepepow", variable=self.v["algorithm"],
                                   value="pepepow")).grid(row=0, column=1, sticky="w", padx=(0, 20))
         self._reg(ttk.Radiobutton(algo, text="Hoohash v2 proposal (OpenCL and CPU only)",
                                   variable=self.v["algorithm"], value="hoohashv2")).grid(row=0, column=2, sticky="w")
@@ -818,7 +821,7 @@ class MinerGUI:
         self.opencl_check = self._reg(ttk.Checkbutton(dev, text="OpenCL (AMD / Intel / NVIDIA)",
                                                       variable=self.v["use_opencl"]))
         self.opencl_check.grid(row=2, column=0, columnspan=7, sticky="w", padx=(20, 0))
-        self.cuda_check = self._reg(ttk.Checkbutton(dev, text="CUDA (NVIDIA, Hoohash only)",
+        self.cuda_check = self._reg(ttk.Checkbutton(dev, text="CUDA (NVIDIA, not Hoohash v2)",
                                                     variable=self.v["use_cuda"]))
         self.cuda_check.grid(row=3, column=0, columnspan=7, sticky="w", padx=(20, 0))
 
@@ -888,6 +891,13 @@ class MinerGUI:
                  (("JSON files", "*.json"), ("All files", "*.*")))
         self._hint(gpu, "Empty = hoominer-tune.json next to hoominer.exe", row=4, column=1, columnspan=2,
                    sticky="w", padx=(6, 0))
+        self._reg(ttk.Checkbutton(gpu, text="Exact FP64 kernel (Hoohash / Pepepow, --hoohash-exact)",
+                                  variable=self.v["hoohash_exact"])).grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self._hint(gpu, "Off (default): fast fixed-point kernel, about 2.3x faster.\n"
+                        "About 1 hash in 6000 is wrong and only loses that nonce:\n"
+                        "every GPU hit is re-checked on the CPU before it is sent.",
+                   row=6, column=0, columnspan=3, sticky="w")
 
         ocl = ttk.LabelFrame(tab, text="OpenCL", padding=10)
         ocl.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
@@ -1935,6 +1945,10 @@ class MinerGUI:
             rate = float(d.get("hashrate") or 0)
             total += rate
             note = d.get("error") or d.get("kernel_options") or ""
+            if not d.get("error") and d.get("fast_kernel"):
+                fast = (f"fast kernel: {d.get('hashes_wrong', 0)} of {d.get('hashes_compared', 0)} "
+                        "hashes differ")
+                note = f"{fast}; {note}" if note else fast
             bus = d.get("bus")
             batch = d.get("batch") or 0
             tree.insert("", "end", values=(d.get("name", "?"), d.get("backend", "?"),

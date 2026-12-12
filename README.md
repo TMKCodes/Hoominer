@@ -41,6 +41,7 @@ The benchmark runs offline. It checks every GPU's hashes against the CPU referen
 | `--benchmark-verify <n>` | With `--benchmark`: nonces checked one by one against the CPU per GPU (default 4096, `0` = off). |
 | `--benchmark-json <file>` | With `--benchmark`: also write the results to `<file>` as JSON. |
 | `--opencl-kernel <file>` | Compile the OpenCL kernel from `<file>` instead of the copy built into the binary. |
+| `--hoohash-exact` | GPU Hoohash and PEPEPOW (OpenCL and CUDA) with the reference's exact FP64 matrix step (about 2.3x slower). By default the GPUs use a fixed-point approximation: about 1 hash in 6000 comes out wrong and only loses that nonce, because every GPU hit is re-checked on the CPU before it is submitted. |
 | `--gpu-autotune <mode>` | OpenCL Hoohash kernel settings per GPU: `auto` (default) tunes once per GPU model, driver and kernel and then reuses the result, `off` uses the built-in defaults, `force` tunes again. |
 | `--gpu-tune-file <file>` | Where the auto-tuner keeps its results (default `hoominer-tune.json` next to the executable). |
 | `--gpu-batch-ms <ms>` | Target duration of one GPU kernel launch. The batch size is tuned automatically to reach it (default 50, `0` = off). Lower values react to new jobs faster; higher values cost less overhead. |
