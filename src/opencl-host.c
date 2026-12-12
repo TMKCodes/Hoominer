@@ -322,21 +322,26 @@ typedef struct cl_device_pci_bus_info_khr
   cl_uint pci_function;
 } cl_device_pci_bus_info_khr;
 
-typedef struct cl_device_topology_pci_amd
+/*
+ * Layout must match AMD's cl_ext.h exactly: the PCIe bus/device/function are
+ * single bytes at offsets 21..23, after 17 unused bytes. (Reading them as
+ * cl_uints right after `type` lands in the unused padding and yields 0.)
+ */
+typedef union cl_device_topology_amd
 {
-  cl_uint bus;
-  cl_uint device;
-  cl_uint function;
-} cl_device_topology_pci_amd;
-
-typedef struct cl_device_topology_amd
-{
-  cl_uint type;
-  union
+  struct
   {
-    cl_device_topology_pci_amd pci;
+    cl_uint type;
     cl_uint data[5];
-  };
+  } raw;
+  struct
+  {
+    cl_uint type;
+    cl_uchar unused[17];
+    cl_uchar bus;
+    cl_uchar device;
+    cl_uchar function;
+  } pcie;
 } cl_device_topology_amd;
 
 static cl_uint get_opencl_pci_bus_id(cl_device_id device)
@@ -344,11 +349,9 @@ static cl_uint get_opencl_pci_bus_id(cl_device_id device)
   cl_int err;
   char extensions[2048] = {0};
 
-  err = clGetDeviceInfo(device, CL_DEVICE_EXTENSIONS, sizeof(extensions), extensions, NULL);
-  if (err != CL_SUCCESS)
-  {
-    return 0;
-  }
+  /* An unreadable extension string only disables the extension-gated queries below. */
+  if (clGetDeviceInfo(device, CL_DEVICE_EXTENSIONS, sizeof(extensions), extensions, NULL) != CL_SUCCESS)
+    extensions[0] = '\0';
 
   /* Generic, vendor-agnostic (preferred when present). */
   if (strstr(extensions, "cl_khr_pci_bus_info") != NULL)
@@ -373,15 +376,18 @@ static cl_uint get_opencl_pci_bus_id(cl_device_id device)
     }
   }
 
-  /* AMD extension. */
-  if (strstr(extensions, "cl_amd_device_topology") != NULL)
+  /*
+   * AMD extension. Queried even when not advertised: the Windows Adrenalin
+   * driver answers CL_DEVICE_TOPOLOGY_AMD but omits cl_amd_device_topology
+   * from CL_DEVICE_EXTENSIONS. Other drivers just return an error here.
+   */
   {
     cl_device_topology_amd topo;
     memset(&topo, 0, sizeof(topo));
     err = clGetDeviceInfo(device, CL_DEVICE_TOPOLOGY_AMD, sizeof(topo), &topo, NULL);
-    if (err == CL_SUCCESS && topo.type == CL_DEVICE_TOPOLOGY_TYPE_PCIE_AMD)
+    if (err == CL_SUCCESS && topo.raw.type == CL_DEVICE_TOPOLOGY_TYPE_PCIE_AMD)
     {
-      return topo.pci.bus;
+      return (cl_uint)topo.pcie.bus;
     }
   }
 
