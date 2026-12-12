@@ -6,7 +6,7 @@
 #include <string.h>
 #include <stdbool.h>
 
-#define HOOMINER_VERSION "0.5.0"
+#define HOOMINER_VERSION "0.6.0"
 
 #define MAX_STRATUM_URLS 16
 
