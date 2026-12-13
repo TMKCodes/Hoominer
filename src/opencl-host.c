@@ -729,8 +729,11 @@ static int append_build_option(char *buf, size_t size, const char *option)
 /* LDS of the Hoohash work-group path (hoohash_nl_queue in Hoohash.cl):
  * double ent[2n + s] + ulong u[n] + uint hw[8][n] + uchar nb[2n + s] +
  * uint cnt[2][8] with s = (n + 3) / 4, plus a margin for what the compiler
- * adds (AMD reports 64 bytes more at n = 1024). */
+ * adds (AMD reports 64 bytes more at n = 1024). The four-row path
+ * (hoohash_nl_queue4) needs ulong u[2n] + uint hw[8][n] + ushort perm[4n] +
+ * ushort sp[2n] + uchar nb[2n] + uint cnt[2][8] = 62n + 64 bytes. */
 #define HOOHASH_LDS_BYTES(n) (58u * (cl_ulong)(n) + 9u * (((cl_ulong)(n) + 3u) / 4u) + 64u + 256u)
+#define HOOHASH_LDS_BYTES_R4(n) (62u * (cl_ulong)(n) + 64u + 256u)
 
 /*
  * Hoohash kernel settings chosen by the host, added to the build options
@@ -762,6 +765,7 @@ static int hoohash_build_options(OpenCLResources *resource, const char *kernel_n
       !append_build_option(opts, size, "-DHOOHASH_V2=1"))
     return 0;
   resource->hoohash_fast = 0;
+  resource->hoohash_r4 = 0;
   if (strcmp(kernel_name, "Hoohash_hash") == 0 || strcmp(kernel_name, "Pepepow_hash") == 0)
   {
     if (opencl_build_option_define(opts, "HOOHASH_FAST", &v))
@@ -781,6 +785,17 @@ static int hoohash_build_options(OpenCLResources *resource, const char *kernel_n
     if (rdna && !append_build_option(opts, size, "-DHOOHASH_RDNA=1"))
       return 0;
   }
+  if (resource->hoohash_fast)
+  {
+    if (opencl_build_option_define(opts, "HOOHASH_R4", &v))
+      resource->hoohash_r4 = v != 0;
+    else if (rdna)
+    {
+      if (!append_build_option(opts, size, "-DHOOHASH_R4=1"))
+        return 0;
+      resource->hoohash_r4 = 1;
+    }
+  }
 
   size_t wg_max;
   if (opencl_build_option_define(opts, "HOOHASH_WG_MAX", &v))
@@ -790,7 +805,8 @@ static int hoohash_build_options(OpenCLResources *resource, const char *kernel_n
     cl_ulong lds = 0;
     (void)clGetDeviceInfo(resource->device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(lds), &lds, NULL);
     wg_max = rdna ? 1024 : 256;
-    while (wg_max > 64 && lds > 0 && HOOHASH_LDS_BYTES(wg_max) > lds)
+    while (wg_max > 64 && lds > 0 &&
+           (resource->hoohash_r4 ? HOOHASH_LDS_BYTES_R4(wg_max) : HOOHASH_LDS_BYTES(wg_max)) > lds)
       wg_max /= 2;
     snprintf(opt, sizeof(opt), "-DHOOHASH_WG_MAX=%zu", wg_max);
     if (!append_build_option(opts, size, opt))
@@ -803,7 +819,9 @@ static int hoohash_build_options(OpenCLResources *resource, const char *kernel_n
   if (!resource->quiet_build)
     printf("%s for %s: %s settings, work-group path up to %zu work items, %s matrix step%s%s\n", kernel_name,
            resource->device_name, rdna ? "RDNA" : "generic", wg_max,
-           resource->hoohash_fast ? "fast (fixed-point)" : "exact (FP64)", resource->tune_options[0] ? ", tuned: " : "",
+           resource->hoohash_fast ? (resource->hoohash_r4 ? "fast (fixed-point, four rows)" : "fast (fixed-point)")
+                                  : "exact (FP64)",
+           resource->tune_options[0] ? ", tuned: " : "",
            resource->tune_options);
   return 1;
 }
@@ -1009,6 +1027,7 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
    * the same work-group path. */
   resource->wg_limit = 0;
   resource->hoohash_fast = 0;
+  resource->hoohash_r4 = 0;
   if (strcmp(kernel_name, "Hoohash_hash") == 0 || strcmp(kernel_name, "Pepepow_hash") == 0 ||
       strcmp(kernel_name, "HoohashV2_hash") == 0)
   {
@@ -1023,7 +1042,7 @@ cl_int compile_opencl_kernel_from_xxd_header(StratumContext *ctx, OpenCLResource
       return CL_INVALID_BUILD_OPTIONS;
     }
     build_options_ptr = build_options;
-    /* The table's type follows hoohash_fast: upload it again for this build. */
+    /* The table's type follows hoohash_fast / hoohash_r4: upload it again for this build. */
     resource->cache_matrix_valid = 0;
   }
 
@@ -1262,6 +1281,11 @@ static cl_int write_if_changed(OpenCLResources *resource, cl_mem buf, void *cach
  * from the same buffer (half its size). The padding row is zero as well.
  */
 #define HOOHASH_DIVIDER 0.0001
+/* matrix_scaled_buf is allocated for cache_matrix_scaled; the fixed-point
+ * table, in either layout, must fit in it. */
+_Static_assert(sizeof(((OpenCLResources *)0)->cache_matrix_fixed) <=
+                   sizeof(((OpenCLResources *)0)->cache_matrix_scaled),
+               "fixed-point table larger than the device buffer");
 static cl_int upload_matrix_if_changed(OpenCLResources *resource, double matrix[64][64])
 {
   if (resource->cache_matrix_valid &&
@@ -1276,14 +1300,32 @@ static cl_int upload_matrix_if_changed(OpenCLResources *resource, double matrix[
       double term = scaled * (double)v;
       resource->cache_matrix_scaled[16 * k + v] = term;
       /* term * 2^22 < 2^33 (term <= 1500): exact scaling, then round. */
-      resource->cache_matrix_fixed[16 * k + v] = (cl_uint)(uint64_t)(term * 4194304.0 + 0.5);
+      cl_uint fixed = (cl_uint)(uint64_t)(term * 4194304.0 + 0.5);
+      if (resource->hoohash_r4)
+      {
+        /* Four-row layout (HoohashMatrixMultiplicationWG4): chain r = k / 1024
+         * runs rows 16r..16r+15; column J = k mod 1024 holds its 4 chains'
+         * terms side by side: [(16 * J + v) * 4 + r]. Columns 1024..1151
+         * repeat columns 0..127 (the fix-up pass of rows 0, 1 and 16r, 16r+1). */
+        size_t J = k & 1023, r = k >> 10;
+        resource->cache_matrix_fixed[(16 * J + v) * 4 + r] = fixed;
+        if (J < 128)
+          resource->cache_matrix_fixed[(16 * (J + 1024) + v) * 4 + r] = fixed;
+      }
+      else
+        resource->cache_matrix_fixed[16 * k + v] = fixed;
     }
   }
+  /* Zero padding after the table: the kernels may prefetch one column (or
+   * step 4096) past the end. */
+  size_t fixed_uints = resource->hoohash_r4 ? HOOHASH_R4_TAB_UINTS : 64 * 64 * 16 + 16;
+  memset(resource->cache_matrix_fixed + (resource->hoohash_r4 ? 1152 * 64 : 64 * 64 * 16), 0,
+         (resource->hoohash_r4 ? 64 : 16) * sizeof(cl_uint));
   cl_int err = clEnqueueWriteBuffer(resource->queue, resource->matrix_buf, CL_FALSE, 0,
                                     sizeof(resource->cache_matrix), resource->cache_matrix, 0, NULL, NULL);
   if (resource->hoohash_fast)
     err |= clEnqueueWriteBuffer(resource->queue, resource->matrix_scaled_buf, CL_FALSE, 0,
-                                sizeof(resource->cache_matrix_fixed), resource->cache_matrix_fixed, 0, NULL, NULL);
+                                fixed_uints * sizeof(cl_uint), resource->cache_matrix_fixed, 0, NULL, NULL);
   else
     err |= clEnqueueWriteBuffer(resource->queue, resource->matrix_scaled_buf, CL_FALSE, 0,
                                 sizeof(resource->cache_matrix_scaled), resource->cache_matrix_scaled, 0, NULL, NULL);

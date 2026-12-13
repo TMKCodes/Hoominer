@@ -26,6 +26,16 @@
 #undef HOOHASH_FAST
 #define HOOHASH_FAST 0
 #endif
+// HOOHASH_R4=1 (fast kernel only): each work item runs four rows of its hash
+// at a time (see HoohashMatrixMultiplicationWG4); the host's linear-term
+// table then has the interleaved layout described there.
+#ifndef HOOHASH_R4
+#define HOOHASH_R4 0
+#endif
+#if !HOOHASH_FAST
+#undef HOOHASH_R4
+#define HOOHASH_R4 0
+#endif
 
 #define BLAKE3_VERSION_STRING "1.8.2"
 #define BLAKE3_KEY_LEN 32
@@ -798,9 +808,26 @@ inline double hoohash_sqrt_plain(double s) {
   return fma(d, h, g);
 }
 #define HOOHASH_DIV_XA(n, d) hoohash_div_plain(n, d)
+// Fast kernel only: the same with one Newton step on a reciprocal seed, and
+// the seed from fp32 (v_rcp_f32 at full rate instead of the fp64 v_rcp_f64):
+// d truncated to fp32 by its bits (d in [1.75, 2) here: a normal float), and
+// the fp32 reciprocal widened by its bits. Measured on gfx1032 for x / a in
+// the ranges above (x = mat * hashMod * v + nonceMod, a in [1.75, 2)): equal
+// to the IEEE quotient in 100,663,296 of 100,663,296 cases, as was one Newton
+// step on rcp_f64 (no Newton step: 63% wrong). Not proven; a wrong quotient
+// only makes that hash wrong, and the host re-checks every hit on the CPU.
+inline double hoohash_div_fast(double n, double d) {
+  float df = as_float((uint)(as_ulong(d) >> 29) - (896u << 23));
+  double r = as_double(((ulong)as_uint(native_recip(df)) + (896ul << 23)) << 29);
+  r = fma(r, fma(-d, r, 1.0), r);
+  double q = n * r;
+  return fma(fma(-d, q, n), r, q);
+}
+#define HOOHASH_DIV_XA_FAST(n, d) hoohash_div_fast(n, d)
 #define HOOHASH_RSQRT1(x) hoohash_div_plain(1.0, hoohash_sqrt_plain(fabs(x) + 1))
 #else
 #define HOOHASH_DIV_XA(n, d) ((n) / (d))
+#define HOOHASH_DIV_XA_FAST(n, d) ((n) / (d))
 #define HOOHASH_RSQRT1(x) (1.0 / sqrt(fabs(x) + 1))
 #endif
 
@@ -1095,8 +1122,8 @@ double ForComplex(double forComplex) { return ComplexNonLinear(forComplex); }
 #define HF_FRAC_BITS 22
 #define HF_THR 85899345u // floor(20.48 * 2^22)
 
-// Bits of 2/pi after 3 zero words.
-__constant uint HF_2PI_BITS[8] = {0u, 0u, 0u, 0xA2F9836Eu, 0x4E441529u, 0xFC2757D1u, 0xF534DDC0u, 0xDB629599u};
+// Bits of 2/pi after 3 zero words: {0, 0, 0, 0xA2F9836E, 0x4E441529, 0xFC2757D1,
+// 0xF534DDC0, 0xDB629599} (hf_reduce selects the words it needs).
 // sin(pi/2 t) = t P(t^2), cos(pi/2 t) = C(t^2), |t| <= 1/2, scaled by
 // sqrt(2) log2(e) (MED) or -1/2 (INT); coefficients 0, 1 in Q61, 2..5 in Q31.
 #define HF_MED_S0 7389910001098968064L
@@ -1152,7 +1179,12 @@ inline ulong hf_reduce(ulong ab) {
   ulong m = (ab & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
   uint p = E - 981u, w = p >> 5, s = 32u - (p & 31u);
   w = E < 981u ? 0u : w; // in bounds; the result is replaced below
-  uint b0 = HF_2PI_BITS[w], b1 = HF_2PI_BITS[w + 1], b2 = HF_2PI_BITS[w + 2], b3 = HF_2PI_BITS[w + 3];
+  // HF_2PI_BITS[w .. w + 3] by selects (a per-lane load sat on the eval's
+  // critical path): |a| < 2^57 (x < 2^57, a < 2), so E <= 1079 and w <= 3.
+  uint b0 = w == 3u ? 0xA2F9836Eu : 0u;
+  uint b1 = w == 3u ? 0x4E441529u : (w == 2u ? 0xA2F9836Eu : 0u);
+  uint b2 = w == 3u ? 0xFC2757D1u : (w == 2u ? 0x4E441529u : (w == 1u ? 0xA2F9836Eu : 0u));
+  uint b3 = w == 3u ? 0xF534DDC0u : (w == 2u ? 0xFC2757D1u : (w == 1u ? 0x4E441529u : 0xA2F9836Eu));
   uint c2 = (uint)(upsample(b0, b1) >> s);
   uint c1 = (uint)(upsample(b1, b2) >> s);
   uint c0 = (uint)(upsample(b2, b3) >> s);
@@ -1230,15 +1262,27 @@ uint hf_forcomplex_term(double x, uint v) {
     one33 = true;
     one66 = true;
   }
-  double arg;
-  if (q2 < 2u) {
-    arg = x + as_double(as_ulong(a) | ((ulong)q2 << 63)); // x + a or x - a
-  } else if (q2 == 2u) {
-    arg = x * a;
-  } else {
-    arg = HOOHASH_DIV_XA(x, a);
-  }
   uint M = v * 1234u;
+  ulong xb = as_ulong(x);
+  if (!one66 && xb >= 0x4280000000000000ul) {
+    // High with x >= 2^41, so |arg| >= 2^40 for every branch (a < 2): the
+    // term (< 0.02) needs arg only to ~2^-22 relative, so fp32 from x and a
+    // truncated to 24 bits (x +- a is x to 2^-40). Sorted High waves skip the
+    // fp64 argument entirely.
+    float xf = as_float((uint)(xb >> 29) - (896u << 23));
+    float af = as_float((uint)(as_ulong(a) >> 29) - (896u << 23));
+    float d = q2 < 2u ? xf : (q2 == 2u ? xf * af : xf * native_recip(af));
+    return (uint)(native_rsqrt(d) * ((float)M * 4194304.0f) + 0.5f);
+  }
+  double arg;
+  if (q2 < 3u) {
+    // x + a, x - a or x * a in one fp64 op: fma(x, 1, +-a) and fma(x, a, +0)
+    // round once, like the add and the multiply (arg is never 0).
+    bool mul = q2 == 2u;
+    arg = fma(x, mul ? a : 1.0, mul ? 0.0 : as_double(as_ulong(a) | ((ulong)q2 << 63)));
+  } else {
+    arg = HOOHASH_DIV_XA_FAST(x, a);
+  }
   ulong ab = as_ulong(arg);
   ulong F;
   if (one66) {
@@ -1465,7 +1509,12 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
       // v == 0 nonlinear steps add +0, the table's entry for v = 0.
       if (nl && nib != 0u)
         break;
+#if HOOHASH_R4
+      // The four-row layout: column J = k mod 1024, chain r = k / 1024.
+      acc += mat_tab[((((k & 1023u) << 4) | nib) << 2) | (k >> 10)];
+#else
       acc += mat_tab[16u * k + nib];
+#endif
       nl = HQ_NL(acc);
       if ((k & 63u) == 63u) {
         uint p = HQ_ROWP(acc);
@@ -1597,7 +1646,8 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 // Tunables (all exact for any value in range: they change scheduling and
 // code generation only, never the arithmetic of a hash):
 //   HOOHASH_WG_MAX    1..1024  work items per work-group the LDS queue holds
-//                              (~60.25 * HOOHASH_WG_MAX + 64 bytes of LDS); larger
+//                              (~60.25 * HOOHASH_WG_MAX + 64 bytes of LDS, or
+//                              62 * HOOHASH_WG_MAX + 64 with HOOHASH_R4); larger
 //                              work-groups take the per-work-item path.
 //   HOOHASH_WG_LIMIT  1..1024  largest work-group declared to the AMD compiler
 //                              (amdgpu_flat_work_group_size, which sets
@@ -1691,7 +1741,9 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 // auto-tuner can try values without recompiling (a runtime loop bound
 // measured the same as the constant, 7.54 vs 7.55 MH/s).
 #ifndef NL_BATCH_WG
-#if HOOHASH_TUNE_RDNA
+#if HOOHASH_TUNE_RDNA && HOOHASH_R4
+#define NL_BATCH_WG 12 // four-row path, 1024 items: 8 22.2, 12 22.4 (before later changes), 13 slower
+#elif HOOHASH_TUNE_RDNA
 #define NL_BATCH_WG 13
 #else
 #define NL_BATCH_WG 16
@@ -1726,6 +1778,25 @@ void HoohashMatrixMultiplication(__global const double *restrict mat,
 #define HQ_HW_LANE(l) (l)
 #endif
 
+#if HOOHASH_R4
+// Queue capacity of the four-row path: HQ4_QLIM queued entries per batch (at
+// most 4 per work item; a wave whose entries do not fit waits for the next
+// batch), plus at most one speculative entry per queued one, so HQ4_CAP =
+// 2 * HQ4_QLIM always holds both.
+#define HQ4_QLIM ((uint)HOOHASH_WG_MAX)
+#define HQ4_CAP (2u * HQ4_QLIM)
+typedef struct {
+  // Queue descriptors (hashMod << 32 | nonceMod << 22 | k << 10 | lid), which
+  // the dense pass overwrites with the ForComplex input (double bits) and the
+  // evaluating lane with the step's term.
+  ulong u[HQ4_CAP];
+  uint hw[8][HOOHASH_WG_MAX]; // hash words per lane, as in the one-row path
+  ushort perm[2 * HQ4_CAP];   // bucket regions (M up, I down | H) -> entry
+  ushort sp[HQ4_CAP];         // entry -> its speculative next-step entry (0xFFFF: none)
+  uchar nb[HQ4_CAP];          // each entry's nibble v
+  uint cnt[2][8];             // per parity: M, I, H, speculative, I with division, -, active, queued
+} hoohash_nl_queue4;
+#endif
 typedef struct {
   // ForComplex inputs in the regions above. The evaluating lane overwrites
   // each entry with ForComplex(input) * v * 1234 (the step's term), and the
@@ -1745,6 +1816,7 @@ typedef struct {
   uint cnt[2][8];
 } hoohash_nl_queue;
 
+
 // Bucket hint: about transformFactorOne = frac(input * 1e-6 / 8), from one
 // fp64 mul and the fraction bits (integer ops). It only decides which lane
 // evaluates the entry (ForComplex recomputes everything exactly), so a rare
@@ -1758,6 +1830,20 @@ inline uint hoohash_bucket_hint(double input) {
   f = e < 0 ? 0u : f; // y < 1: hint only
   return f < 0x547AE147u ? 0u : (f < 0xA8F5C28Fu ? 1u : 2u); // 0.33, 0.66 * 2^32
 }
+#if HOOHASH_R4
+// The same with Intermediate split by its argument: bucket 3 when
+// frac(y / 4) is in [3/4, 1), i.e. f in [3/8, 1/2), where the argument is
+// x / a (the division), so the other Intermediate waves skip it.
+inline uint hoohash_bucket_hint4(double input) {
+  ulong yb = as_ulong(input * (COMPLEX_TRANSFORM_MULTIPLIER / 8.0));
+  int e = (int)((yb >> 52) & 0x7FFul) - 1023;
+  ulong m = (yb & 0xFFFFFFFFFFFFFul) | 0x10000000000000ul;
+  uint f = (uint)(((m << (uint)clamp(e, 0, 63)) & 0xFFFFFFFFFFFFFul) >> 20);
+  f = e < 0 ? 0u : f;
+  uint b = f < 0x547AE147u ? 0u : (f < 0xA8F5C28Fu ? 1u : 2u);
+  return (f >> 29) == 3u ? 3u : b;
+}
+#endif
 
 // Every work item of the work-group must call this (it has barriers).
 // nl_batch: linear steps between nonlinear phases (>= 1, uniform).
@@ -1993,6 +2079,325 @@ void HoohashMatrixMultiplicationWG(__global const double *restrict mat,
   b3_hash32(result, output);
 }
 
+#if HOOHASH_R4
+// ---- Four rows per work item (fast kernel) ----
+// Rows depend on each other only through one bit: the first step of row i + 1
+// is nonlinear iff product[i] ends with TransformFactor <= 0.02. So a work
+// item runs four chains of 16 consecutive rows (chain r: rows 16r .. 16r + 15)
+// in lockstep over the 1024 column steps J = 16 * 64 .. : at J the chains are
+// at rows 16r + (J >> 6), column J & 63. The column nibble is shared, so one
+// nibble read, one address and one 16-byte load (host table entry
+// tab[(16 J + v) * 4 + r]) serve four steps, and a row end is the end of the
+// inner loop instead of a test in every step.
+// Chain r > 0 needs the end bit of row 16r - 1 (the last row of chain r - 1)
+// at its first step. It is taken as 0 (linear), which is wrong when that row
+// ends in the window and v(column 0) != 0 (~2.8% per chain, 8.4% of hashes).
+// Fix-up: a work item with a wrong guess runs row group 0 again (J = 1024 ..
+// 1087, all four chains, the true start bits) through the same batches, and
+// group 1 too (J = 1088 .. 1151) if a row-0 end bit changed; the host table
+// repeats groups 0 and 1 at J = 1024 .. 1151 for this. A later row whose start
+// bit then changes keeps its first value: tools/fastmath/model.c (hashes4)
+// counts 0.029% of hashes differing from the one-row fast path.
+#define HQ4_ANYNL(a) (min(min((a).x, (a).y), min((a).z, (a).w)) <= HF_THR)
+#define HQ4_NLBITS(a)                                                         \
+  ((uint)((a).x <= HF_THR) | ((uint)((a).y <= HF_THR) << 1) |                 \
+   ((uint)((a).z <= HF_THR) << 2) | ((uint)((a).w <= HF_THR) << 3))
+// All four rows ended (J is now a multiple of 64): pair bytes, the next rows'
+// start bits, reset. At J = 1024 the main pass ends: a fix-up starts if a
+// start guess was wrong (end bit of chain r - 1 set and v(0) != 0). At 1088
+// (fix-up group 0 done) the pair-0 bytes take the new row-0 values
+// (b - p0_old + p0_new), and group 1 follows if a row-0 end bit changed; at
+// 1152 the pair-0 bytes are the new row 0 + row 1. p0 / e0 keep the first
+// pass's row-0 values and end bits.
+#define HQ4_TOP(s, b) s = ((s) & 0x00FFFFFFFFFFFFFFul) | ((ulong)((b) & 0xFFu) << 56)
+#define HQ4_FOLD()                                                            \
+  {                                                                           \
+    uint4 p_ = (acc >> HF_FRAC_BITS) & 0xFFu;                                 \
+    uint eb_ = HQ4_NLBITS(acc);                                               \
+    if (J <= 1024u) {                                                         \
+      if (J == 64u) {                                                         \
+        p0 = p_.x | (p_.y << 8) | (p_.z << 16) | (p_.w << 24);                \
+        e0 = eb_;                                                             \
+      }                                                                       \
+      if ((J & 64u) == 0u) { /* the finished rows were odd */                 \
+        s0 = (s0 << 8) | ((prev + p_.x) & 0xFFu);                             \
+        s1 = (s1 << 8) | (((prev >> 8) + p_.y) & 0xFFu);                      \
+        s2 = (s2 << 8) | (((prev >> 16) + p_.z) & 0xFFu);                     \
+        s3 = (s3 << 8) | (((prev >> 24) + p_.w) & 0xFFu);                     \
+      } else {                                                                \
+        prev = p_.x | (p_.y << 8) | (p_.z << 16) | (p_.w << 24);              \
+      }                                                                       \
+      sbm = eb_;                                                              \
+      if (J == 1024u) {                                                       \
+        uint mm_ = (eb_ << 1) & 0xEu;                                         \
+        if (mm_ != 0u && HNIB(0u) != 0u) {                                    \
+          jlim = 1088u;                                                       \
+          sbm = 1u | mm_;                                                     \
+        }                                                                     \
+      }                                                                       \
+    } else if (J == 1088u) {                                                  \
+      HQ4_TOP(s0, (uint)(s0 >> 56) - (p0 & 0xFFu) + p_.x);                    \
+      HQ4_TOP(s1, (uint)(s1 >> 56) - ((p0 >> 8) & 0xFFu) + p_.y);             \
+      HQ4_TOP(s2, (uint)(s2 >> 56) - ((p0 >> 16) & 0xFFu) + p_.z);            \
+      HQ4_TOP(s3, (uint)(s3 >> 56) - (p0 >> 24) + p_.w);                      \
+      prev = p_.x | (p_.y << 8) | (p_.z << 16) | (p_.w << 24);                \
+      if (eb_ != e0) {                                                        \
+        jlim = 1152u;                                                         \
+        sbm = eb_;                                                            \
+      }                                                                       \
+    } else {                                                                  \
+      HQ4_TOP(s0, prev + p_.x);                                               \
+      HQ4_TOP(s1, (prev >> 8) + p_.y);                                        \
+      HQ4_TOP(s2, (prev >> 16) + p_.z);                                       \
+      HQ4_TOP(s3, (prev >> 24) + p_.w);                                       \
+    }                                                                         \
+    acc = (uint4)(0u);                                                        \
+  }
+// Wave helpers: one queue reservation per wave32 wave (RDNA). The masks are
+// 32 bits, so wave64 (GCN / CDNA, or RDNA built for wave64) and other
+// targets use the per-work-item forms, where a "wave" is one work item.
+// __builtin_amdgcn_wavefrontsize() is a compile-time constant (no macro for
+// it is defined here), so the unused form is compiled out.
+#if defined(__AMDGCN__) || defined(__AMDGPU__)
+#define HQ4_W32 (__builtin_amdgcn_wavefrontsize() == 32)
+#define HQ4_BALLOT(x)                                                         \
+  (HQ4_W32 ? (uint)__builtin_amdgcn_ballot_w64((x) != 0u) : ((x) != 0u ? 1u : 0u))
+#define HQ4_LANE_BELOW(mask) (HQ4_W32 ? __builtin_amdgcn_mbcnt_lo((mask), 0u) : 0u)
+#define HQ4_FIRST(x) (HQ4_W32 ? __builtin_amdgcn_readfirstlane(x) : (x))
+#else
+#define HQ4_BALLOT(x) ((x) != 0u ? 1u : 0u)
+#define HQ4_LANE_BELOW(mask) 0u
+#define HQ4_FIRST(x) (x)
+#endif
+#define HQ4_TAB(J, v) (*(__global const uint4 *)((__global const uchar *)mat_tab + (((J) << 8) | ((v) << 4))))
+
+void HoohashMatrixMultiplicationWG4(__global const double *restrict mat,
+                                    __global const uint *restrict mat_tab,
+                                    const uchar *hashBytes, uchar *output,
+                                    ulong nonce, __local hoohash_nl_queue4 *q,
+                                    const uint nl_batch) {
+  __private uchar result[32];
+  uint H[8];
+  for (int i = 0; i < 8; i++) {
+    H[i] = ((uint)hashBytes[i * 4] << 24) | ((uint)hashBytes[i * 4 + 1] << 16) |
+           ((uint)hashBytes[i * 4 + 2] << 8) | (uint)hashBytes[i * 4 + 3];
+  }
+  const uint hm = H[0] ^ H[1] ^ H[2] ^ H[3] ^ H[4] ^ H[5] ^ H[6] ^ H[7];
+  const uint lid = (uint)get_local_id(0);
+  const uint lsz = (uint)get_local_size(0);
+  const uint dlo = ((uint)(nonce & 0xFF) << 22) | lid;
+  __local uint *hw0 = &q->hw[0][0];
+  const uint lw = HQ_HW_LANE(lid);
+  for (int i = 0; i < 8; i++) {
+    uint x = as_uint(as_uchar4(H[i]).s3210);
+    hw0[i * HQ_HW_STRIDE + lw] = ((x >> 4) & 0x0F0F0F0Fu) | ((x & 0x0F0F0F0Fu) << 4);
+  }
+  __local const uint *hwl = hw0 + lw;
+  const uint lid4 = lw << 2;
+  for (uint i = lid; i < 16u; i += lsz)
+    q->cnt[i >> 3][i & 7u] = 0u;
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  ulong s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  uint4 acc = (uint4)(0u), t = (uint4)(0u);
+  uint prev = 0u; // the even rows' bytes, chain r in byte r
+  uint sbm = 1u; // start bits of the current rows (row 0: sw = 0; others taken as 0)
+  uint J = 0;
+  uint jlim = 1024u; // 1088 / 1152 during a fix-up
+  uint p0 = 0u, e0 = 0u;
+  uint parity = 0;
+  // Invariant at the top of the linear phase: nib = v(J), t = tab(J, nib).
+  uint nib = HNIB(0u);
+  t = HQ4_TAB(0u, nib);
+  bool pf = false; // rows ended, not yet folded (one fold site, here)
+  for (;;) {
+    if (pf) {
+      HQ4_FOLD()
+      pf = false;
+    }
+    HQ_PRIO(1);
+    bool stop = false;
+    if (J < jlim) {
+      if ((J & 63u) == 0u) {
+        // Row start: the start bits decide (v == 0 adds 0 either way).
+        stop = sbm != 0u && nib != 0u;
+        if (!stop) {
+          acc = t;
+          J++;
+          nib = HNIB(J);
+          t = HQ4_TAB(J, nib);
+        }
+      }
+      if (!stop) {
+        uint K = J << 7;
+        const uint Kend = min(K + (nl_batch << 7), ((J | 63u) + 1u) << 7);
+        while (K < Kend) {
+          if (nib != 0u && HQ4_ANYNL(acc)) {
+            stop = true;
+            break;
+          }
+          uint Kn = K + 128u;
+          uint nib_n = HNIB_K(Kn);
+          acc += t;
+          t = *(__global const uint4 *)((__global const uchar *)mat_tab + ((Kn << 1) | (nib_n << 4)));
+          K = Kn;
+          nib = nib_n;
+        }
+        J = K >> 7;
+        pf = !stop && (J & 63u) == 0u;
+      }
+    }
+    HQ_PRIO(0);
+    __local uint *c = q->cnt[parity];
+    uint m = 0u;
+    // Any lane still active (a pending fold may start a fix-up): one plain
+    // store per wave; same-address atomics from every lane serialise.
+    {
+      uint am = HQ4_BALLOT(J < jlim || pf);
+      if (am != 0u && HQ4_LANE_BELOW(HQ4_BALLOT(1u)) == 0u)
+        c[6] = 1u;
+    }
+    if (stop)
+      m = (J & 63u) == 0u ? sbm : HQ4_NLBITS(acc);
+    // Entry indices: one atomic per wave (lanes with different entry counts
+    // would otherwise serialise on the counter). Chain r's entries of a wave
+    // are contiguous: i_r = wbase + (entries of chains < r) + (lanes below
+    // with chain r).
+    uint b0 = HQ4_BALLOT(m & 1u), b1 = HQ4_BALLOT(m & 2u);
+    uint b2 = HQ4_BALLOT(m & 4u), b3 = HQ4_BALLOT(m & 8u);
+    uint o1 = popcount(b0), o2 = o1 + popcount(b1), o3 = o2 + popcount(b2);
+    uint ntot = o3 + popcount(b3);
+    uint wbase = 0u;
+    if (ntot != 0u) {
+      if (HQ4_LANE_BELOW(HQ4_BALLOT(1u)) == 0u)
+        wbase = atomic_add(&c[7], ntot);
+      wbase = HQ4_FIRST(wbase);
+    }
+    const bool ok = wbase + ntot <= HQ4_QLIM; // wave-uniform
+    if (m != 0u && ok) {
+      // The linear chains take their step now, and the next column's entry is
+      // loaded while the nonlinear terms are computed.
+      acc.x += (m & 1u) ? 0u : t.x;
+      acc.y += (m & 2u) ? 0u : t.y;
+      acc.z += (m & 4u) ? 0u : t.z;
+      acc.w += (m & 8u) ? 0u : t.w;
+      nib = HNIB(J + 1u);
+      t = HQ4_TAB(J + 1u, nib);
+    }
+    if (m != 0u) {
+      ulong dh = ((ulong)hm << 32) | (((J & 1023u) << 10) | dlo); // k = (J mod 1024) + 1024 r
+      uint i0 = wbase + HQ4_LANE_BELOW(b0), i1 = wbase + o1 + HQ4_LANE_BELOW(b1);
+      uint i2 = wbase + o2 + HQ4_LANE_BELOW(b2), i3 = wbase + o3 + HQ4_LANE_BELOW(b3);
+      if ((m & 1u) && i0 < HQ4_QLIM) q->u[i0] = dh;
+      if ((m & 2u) && i1 < HQ4_QLIM) q->u[i1] = dh | (1ul << 20);
+      if ((m & 4u) && i2 < HQ4_QLIM) q->u[i2] = dh | (2ul << 20);
+      if ((m & 8u) && i3 < HQ4_QLIM) q->u[i3] = dh | (3ul << 20);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint nA = c[6], nU = min(c[7], HQ4_QLIM);
+    if (lid == 0u) {
+      __local uint *c2 = q->cnt[parity ^ 1u];
+      for (uint i = 0; i < 8u; i++)
+        c2[i] = 0u;
+    }
+    if (nA == 0u)
+      break;
+    // Dense pass: the reference's input (mat[k] * hashMod) * v + nonceMod,
+    // the bucket hint, and the entry's place in the evaluation order.
+    for (uint e = lid; e < nU; e += lsz) {
+      ulong d = q->u[e];
+      uint ow = (uint)d & 1023u, kk = ((uint)d >> 10) & 4095u;
+      double hashMod = (double)(uint)(d >> 32);
+      double nonceMod = (double)(((uint)d >> 22) & 255u);
+      uint k2 = kk + 1u;
+      // Both matrix entries (adjacent, usually one cache line) and both
+      // nibbles up front, so the speculative input does not wait behind the
+      // first one's latency chain.
+      double m1 = mat[kk], m2 = mat[min(k2, 4095u)];
+      uint nib = HNIB_OF(ow, kk), nib2 = HNIB_OF(ow, k2);
+      double matrixScaledByHash = m1 * hashMod;
+      double matrixScaledByHashAndVector = matrixScaledByHash * NIBBLE_VALUE[nib];
+      double input = matrixScaledByHashAndVector + nonceMod;
+      uint b = hoohash_bucket_hint4(input);
+      uint n = atomic_inc(&c[b == 3u ? 4u : b]);
+      uint slot = b == 0u ? n : (b == 1u ? HQ4_CAP - 1u - n : (b == 2u ? HQ4_CAP + n : 2u * HQ4_CAP - 1u - n));
+      q->u[e] = as_ulong(input);
+      q->nb[e] = (uchar)nib;
+      q->perm[slot] = (ushort)e;
+      // Speculation: after a High step the chain's next step is nonlinear
+      // too with P ~ 0.94 (the term is tiny), and its input does not depend
+      // on acc. So the next step's entry is queued as well (same row, v != 0,
+      // room left); the owner uses it iff the exact test says so.
+      ushort spx = 0xFFFFu;
+      if (b == 2u && (k2 & 63u) != 0u && nib2 != 0u) {
+        double ms2 = m2 * hashMod;
+        double msv2 = ms2 * NIBBLE_VALUE[nib2];
+        double input2 = msv2 + nonceMod;
+        uint b2 = hoohash_bucket_hint4(input2);
+        uint si = nU + atomic_inc(&c[3]);
+        uint n2 = atomic_inc(&c[b2 == 3u ? 4u : b2]);
+        uint slot2 = b2 == 0u ? n2 : (b2 == 1u ? HQ4_CAP - 1u - n2 : (b2 == 2u ? HQ4_CAP + n2 : 2u * HQ4_CAP - 1u - n2));
+        q->u[si] = as_ulong(input2);
+        q->nb[si] = (uchar)nib2;
+        q->perm[slot2] = (ushort)si;
+        spx = (ushort)si;
+      }
+      q->sp[e] = spx;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // Order M | I | I with division | H (bucket regions: M up from 0, I down
+    // from HQ4_CAP - 1, H up from HQ4_CAP, I/div down from 2 HQ4_CAP - 1).
+    uint nM = c[0], nI = c[1];
+    uint e1 = nM, e2 = nM + nI, e3 = e2 + c[4], total = e3 + c[2];
+    for (uint s = lid; s < total; s += lsz) {
+      uint pi = s < e1 ? s
+                       : (s < e2 ? HQ4_CAP - 1u - (s - e1)
+                                 : (s < e3 ? 2u * HQ4_CAP - 1u - (s - e2) : HQ4_CAP + (s - e3)));
+      uint p = q->perm[pi];
+      q->u[p] = (ulong)hf_forcomplex_term(as_double(q->u[p]), (uint)q->nb[p]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (m != 0u && ok) {
+      uint4 a = (uint4)(0u), sx = (uint4)(0xFFFFu);
+      if (m & 1u) { uint i = wbase + HQ4_LANE_BELOW(b0); a.x = (uint)q->u[i]; sx.x = q->sp[i]; }
+      if (m & 2u) { uint i = wbase + o1 + HQ4_LANE_BELOW(b1); a.y = (uint)q->u[i]; sx.y = q->sp[i]; }
+      if (m & 4u) { uint i = wbase + o2 + HQ4_LANE_BELOW(b2); a.z = (uint)q->u[i]; sx.z = q->sp[i]; }
+      if (m & 8u) { uint i = wbase + o3 + HQ4_LANE_BELOW(b3); a.w = (uint)q->u[i]; sx.w = q->sp[i]; }
+      acc += a;
+      J++;
+      pf = (J & 63u) == 0u;
+      if (!pf) {
+        // The next step (nib, t already loaded): take it now if every chain
+        // that needs the nonlinear step there has its speculative entry.
+        uint sm = (sx.x != 0xFFFFu ? 1u : 0u) | (sx.y != 0xFFFFu ? 2u : 0u) |
+                  (sx.z != 0xFFFFu ? 4u : 0u) | (sx.w != 0xFFFFu ? 8u : 0u);
+        uint m2 = nib != 0u ? HQ4_NLBITS(acc) : 0u;
+        if (sm != 0u && m2 != 0u && (m2 & ~sm) == 0u) {
+          uint4 a2 = t;
+          if (m2 & 1u) a2.x = (uint)q->u[sx.x];
+          if (m2 & 2u) a2.y = (uint)q->u[sx.y];
+          if (m2 & 4u) a2.z = (uint)q->u[sx.z];
+          if (m2 & 8u) a2.w = (uint)q->u[sx.w];
+          acc += a2;
+          J++;
+          nib = HNIB(J);
+          t = HQ4_TAB(J, nib);
+          pf = (J & 63u) == 0u;
+        }
+      }
+    }
+    parity ^= 1u;
+  }
+  for (int i = 0; i < 8; i++) {
+    result[i] = hashBytes[i] ^ (uchar)(s0 >> (56 - 8 * i));
+    result[8 + i] = hashBytes[8 + i] ^ (uchar)(s1 >> (56 - 8 * i));
+    result[16 + i] = hashBytes[16 + i] ^ (uchar)(s2 >> (56 - 8 * i));
+    result[24 + i] = hashBytes[24 + i] ^ (uchar)(s3 >> (56 - 8 * i));
+  }
+  b3_hash32(result, output);
+}
+#endif
+
 typedef struct {
   ulong nonce;
   uchar hash[32];
@@ -2025,6 +2430,13 @@ typedef struct {
 #define HOOHASH_KERNEL_ATTR HOOHASH_VGPR_ATTR
 #endif
 
+#if HOOHASH_R4
+#define HQ_WG_FN HoohashMatrixMultiplicationWG4
+#define HQ_QUEUE_T hoohash_nl_queue4
+#else
+#define HQ_WG_FN HoohashMatrixMultiplicationWG
+#define HQ_QUEUE_T hoohash_nl_queue
+#endif
 // Matrix step of both kernels. The work-group version needs a local queue
 // entry per work item; larger work-groups (or -DHOOHASH_WG_PATH=0) use the
 // per-work-item version. The branch is uniform for the whole launch, and every
@@ -2032,7 +2444,7 @@ typedef struct {
 // compute the same hash; only `nonce & 0xFF` of the nonce is used. A macro,
 // so the __local queue is declared in the kernel itself.
 #if HOOHASH_WG_PATH
-#define HOOHASH_MATRIX_STEP(mat, tab, first, out, nonce, nlb)                       do {                                                                             if (get_local_size(0) <= HOOHASH_WG_MAX)                                         HoohashMatrixMultiplicationWG(mat, tab, first, out, nonce, &nl_queue,                                         (nlb) ? (nlb) : (uint)NL_BATCH_WG);            else                                                                             HoohashMatrixMultiplication(mat, tab, first, out, nonce, NL_BATCH);        } while (0)
+#define HOOHASH_MATRIX_STEP(mat, tab, first, out, nonce, nlb)                       do {                                                                             if (get_local_size(0) <= HOOHASH_WG_MAX)                                         HQ_WG_FN(mat, tab, first, out, nonce, &nl_queue,                                         (nlb) ? (nlb) : (uint)NL_BATCH_WG);            else                                                                             HoohashMatrixMultiplication(mat, tab, first, out, nonce, NL_BATCH);        } while (0)
 #else
 #define HOOHASH_MATRIX_STEP(mat, tab, first, out, nonce, nlb)                       do {                                                                             (void)(nlb);                                                                   (void)nl_queue_none;                                                           HoohashMatrixMultiplication(mat, tab, first, out, nonce, NL_BATCH);          } while (0)
 #endif
@@ -2091,9 +2503,9 @@ __kernel HOOHASH_KERNEL_ATTR void HOOHASH_KERNEL_NAME(const ulong local_size, co
 
   uchar final_hash[DOMAIN_HASH_SIZE];
 #if HOOHASH_WG_PATH
-  __local hoohash_nl_queue nl_queue;
+  __local HQ_QUEUE_T nl_queue;
 #else
-  __local hoohash_nl_queue *nl_queue_none = 0;
+  __local HQ_QUEUE_T *nl_queue_none = 0;
 #endif
   HOOHASH_MATRIX_STEP(matrix, matrix_scaled, first_pass, final_hash, nonce, nl_batch_wg);
   // printf("Work item %d incremented nonces_processed\n", nonceId);
@@ -2152,9 +2564,9 @@ __kernel HOOHASH_KERNEL_ATTR void Pepepow_hash(const ulong local_size, const ulo
 
   uchar final_hash[DOMAIN_HASH_SIZE];
 #if HOOHASH_WG_PATH
-  __local hoohash_nl_queue nl_queue;
+  __local HQ_QUEUE_T nl_queue;
 #else
-  __local hoohash_nl_queue *nl_queue_none = 0;
+  __local HQ_QUEUE_T *nl_queue_none = 0;
 #endif
   HOOHASH_MATRIX_STEP(matrix, matrix_scaled, first_pass, final_hash, nonce_val, nl_batch_wg);
 

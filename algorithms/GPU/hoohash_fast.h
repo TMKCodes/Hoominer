@@ -45,6 +45,7 @@
 #define HF_MULHI_I32(a, b) __mulhi((int)(a), (int)(b))
 #define HF_MULHI_U32(a, b) __umulhi((unsigned int)(a), (unsigned int)(b))
 #define HF_RSQRTF(x) rsqrtf(x)
+#define HF_RCPF(x) __frcp_rn(x)
 #define HF_AS_DOUBLE(u) __longlong_as_double((long long)(u))
 #define HF_AS_U64(d) ((uint64_t)__double_as_longlong(d))
 #define HF_AS_FLOAT(u) __uint_as_float(u)
@@ -59,6 +60,7 @@
 #define HF_MULHI_I32(a, b) ((int32_t)(((int64_t)(int32_t)(a) * (int64_t)(int32_t)(b)) >> 32))
 #define HF_MULHI_U32(a, b) ((uint32_t)(((uint64_t)(uint32_t)(a) * (uint64_t)(uint32_t)(b)) >> 32))
 #define HF_RSQRTF(x) (1.0f / sqrtf(x))
+#define HF_RCPF(x) (1.0f / (x))
 static inline double hf_as_double(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
 static inline uint64_t hf_as_u64(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
 static inline float hf_as_float(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
@@ -143,7 +145,7 @@ HF_FN int64_t hf_mul64s32(int64_t v, int32_t t)
 }
 
 /*
- * Q = (a * 2/pi mod 4) * 2^62 mod 2^64 for the double a with bits ab, |a| < 2^59.
+ * Q = (a * 2/pi mod 4) * 2^62 mod 2^64 for the double a with bits ab, |a| < 2^57.
  * a = +-m 2^e (m the 53-bit mantissa, e = E - 1075). For integer m only the
  * bits of C = 2/pi 2^(e + 62) below 2^64 matter mod 2^64, and 32 bits below
  * the point keep the error under m 2^-32 < 2^21 units of Q (2^-41 in y):
@@ -160,7 +162,12 @@ HF_FN uint64_t hf_reduce(uint64_t ab)
     return 0;
   uint64_t m = (ab & 0xFFFFFFFFFFFFFull) | (1ull << 52);
   uint32_t p = E - 981u, w = p >> 5, s = 32u - (p & 31u);
-  uint32_t b0 = HF_2PI_BITS[w], b1 = HF_2PI_BITS[w + 1], b2 = HF_2PI_BITS[w + 2], b3 = HF_2PI_BITS[w + 3];
+  /* HF_2PI_BITS[w .. w + 3] by selects, not a per-lane table load: the
+   * arguments here have |a| < 2^57, so E <= 1079 and w <= 3. */
+  uint32_t b0 = w == 3u ? HF_2PI_BITS[3] : 0u;
+  uint32_t b1 = w == 3u ? HF_2PI_BITS[4] : (w == 2u ? HF_2PI_BITS[3] : 0u);
+  uint32_t b2 = w == 3u ? HF_2PI_BITS[5] : (w == 2u ? HF_2PI_BITS[4] : (w == 1u ? HF_2PI_BITS[3] : 0u));
+  uint32_t b3 = w == 3u ? HF_2PI_BITS[6] : (w == 2u ? HF_2PI_BITS[5] : (w == 1u ? HF_2PI_BITS[4] : HF_2PI_BITS[3]));
   uint32_t c2 = (uint32_t)((((uint64_t)b0 << 32) | b1) >> s);
   uint32_t c1 = (uint32_t)((((uint64_t)b1 << 32) | b2) >> s);
   uint32_t c0 = (uint32_t)((((uint64_t)b2 << 32) | b3) >> s);
@@ -270,6 +277,18 @@ HF_FN uint32_t hf_forcomplex_term(double x, uint32_t v)
     one33 = 1;
     one66 = 1;
   }
+  uint32_t M = v * 1234u;
+  uint64_t xb = HF_AS_U64(x);
+  if (!one66 && xb >= 0x4280000000000000ull)
+  {
+    /* High with x >= 2^41, so |arg| >= 2^40 for every branch (a < 2): the
+     * term (< 0.02) needs arg only to ~2^-22 relative, so it is computed in
+     * fp32 from x and a truncated to 24 bits (x +- a is x to 2^-40). */
+    float xf = HF_AS_FLOAT((uint32_t)(xb >> 29) - (896u << 23));
+    float af = HF_AS_FLOAT((uint32_t)(HF_AS_U64(a) >> 29) - (896u << 23));
+    float d = q2 < 2u ? xf : (q2 == 2u ? xf * af : xf * HF_RCPF(af));
+    return (uint32_t)(HF_RSQRTF(d) * ((float)M * 4194304.0f) + 0.5f);
+  }
   double arg;
   if (q2 < 2u)
     arg = x + HF_AS_DOUBLE(HF_AS_U64(a) | ((uint64_t)q2 << 63)); /* x + a or x - a */
@@ -277,7 +296,6 @@ HF_FN uint32_t hf_forcomplex_term(double x, uint32_t v)
     arg = x * a;
   else
     arg = x / a;
-  uint32_t M = v * 1234u;
   uint64_t ab = HF_AS_U64(arg);
   if (one66)
   {

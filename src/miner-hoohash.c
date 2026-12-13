@@ -1907,6 +1907,7 @@ int run_hoohash_benchmark(StratumContext *ctx, int seconds, const char *json_pat
 #define TUNE_MIN_GAIN 0.01
 #define TUNE_QUICK_SINGLE 32
 #define TUNE_LDS_BYTES(n) (58u * (cl_ulong)(n) + 9u * (((cl_ulong)(n) + 3u) / 4u) + 64u + 256u) /* hoohash_nl_queue + compiler margin, as the host */
+#define TUNE_LDS_BYTES_R4(n) (62u * (cl_ulong)(n) + 64u + 256u) /* hoohash_nl_queue4 (HOOHASH_R4) */
 
 typedef struct
 {
@@ -2160,10 +2161,12 @@ static int tune_best(const TuneCand *c, int n, const int *skip, int no_fallback)
   return best;
 }
 
-static unsigned tune_start_batch(size_t wg)
+static unsigned tune_start_batch(size_t wg, int r4)
 {
-  /* Measured on RDNA2: 13 at 1024 items, 16 at 256; in between a guess the
-   * search corrects. */
+  /* Measured on RDNA2: 13 at 1024 items, 16 at 256 (four-row path: 12 at
+   * 1024); in between a guess the search corrects. */
+  if (r4)
+    return wg >= 1024 ? 12 : (wg >= 512 ? 13 : 14);
   return wg >= 1024 ? 13 : (wg >= 768 ? 14 : (wg >= 512 ? 15 : 16));
 }
 
@@ -2381,7 +2384,8 @@ void opencl_autotune_hoohash(StratumContext *ctx, OpenCLResources *r, const char
          TUNE_ALGO, r->device_name, amd ? (rdna ? "AMD RDNA" : "AMD") : vendor, cus, (unsigned long long)(lds / 1024));
   fflush(stdout);
   const double t_start = mining_now_ms();
-  const unsigned def_batch = fix_batch ? 0 : ((amd && rdna) ? 13 : 16); /* the kernel's NL_BATCH_WG */
+  const int r4 = r->hoohash_r4; /* the default build's path; the candidates keep it */
+  const unsigned def_batch = fix_batch ? 0 : ((amd && rdna) ? (r4 ? 12 : 13) : 16); /* the kernel's NL_BATCH_WG */
 
   /* 1. Work-group sizes (and the per-work-item path). */
   tune_eval(ctx, r, def, def_batch, &nonce_pos);
@@ -2391,13 +2395,14 @@ void opencl_autotune_hoohash(StratumContext *ctx, OpenCLResources *r, const char
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && nc < TUNE_MAX_CANDS; i++)
     {
       size_t wg = sizes[i];
-      if ((amd && wg < 256) || (lds > 0 && TUNE_LDS_BYTES(wg) > lds) || (!amd && wg > dev_max_wg))
+      if ((amd && wg < 256) || (lds > 0 && (r4 ? TUNE_LDS_BYTES_R4(wg) : TUNE_LDS_BYTES(wg)) > lds) ||
+          (!amd && wg > dev_max_wg))
         continue;
       int vgpr = (amd && !fix_vgpr) ? 64 : -1;
       if (tune_find(c, nc, wg, vgpr, 0))
         continue;
       tune_set(&c[nc], wg, vgpr, 0);
-      tune_eval(ctx, r, &c[nc], fix_batch ? 0 : tune_start_batch(wg), &nonce_pos);
+      tune_eval(ctx, r, &c[nc], fix_batch ? 0 : tune_start_batch(wg, r4), &nonce_pos);
       nc++;
     }
   }

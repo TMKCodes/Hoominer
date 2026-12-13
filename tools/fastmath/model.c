@@ -7,6 +7,8 @@
  *                     (hashBytes ^ scaledValues), fast vs reference, on N random
  *                     first-pass hashes over 8 jobs (equal bytes = equal hash)
  *   model dump J NONCE  scaled bytes of one (job, first-pass seed) for GPU cross-checks
+ *   model hashes4 N [ref]  the OpenCL four-row path (HOOHASH_R4) against the one-row
+ *                     fast path (and the reference with "ref")
  *
  * Build (no BLAKE3 needed: random first-pass hashes stand in for BLAKE3 output):
  *   MSVC:  cl /O2 /fp:precise tools\fastmath\model.c /Fe:model.exe
@@ -169,6 +171,88 @@ static void fast_scaled(double mat[64][64], const uint8_t *hb, uint64_t nonce, u
   }
 }
 
+/* One row of the fast matrix step from its start bit (the first step is
+ * nonlinear iff start && v != 0): returns floor(product) (units of 1) mod 2^10
+ * and sets *end to the row's end bit (the next row's start bit). */
+static uint32_t fast_row(double mat[64][64], const uint8_t *hb, double hashMod, double nonceMod, int row,
+                         int start, int *end)
+{
+  uint32_t acc = 0;
+  int nl = start;
+  for (int j = 0; j < 64; j++)
+  {
+    uint32_t v = (j & 1) ? (hb[j >> 1] & 15u) : (hb[j >> 1] >> 4);
+    uint32_t t;
+    if (nl && v != 0)
+    {
+      double x = (mat[row][j] * hashMod) * (double)v + nonceMod;
+      t = hf_forcomplex_term(x, v);
+    }
+    else
+      t = g_tab[16 * (64 * row + j) + v];
+    acc += t;
+    nl = acc <= HF_THR;
+  }
+  *end = nl;
+  return acc >> HF_FRAC_BITS;
+}
+
+/* The OpenCL four-row path (HOOHASH_R4, HoohashMatrixMultiplicationWG4):
+ * chain r = rows 16r .. 16r + 15 from start bit 1 (r = 0) or 0 (r > 0, a
+ * guess); then, if a guess was wrong (the end bit of row 16r - 1 is set and
+ * v(0) != 0), row group 0 again with the true start bits, and group 1 as well
+ * if a row-0 end bit changed. Rows after that keep their first-pass values. */
+static void fast_scaled_r4(double mat[64][64], const uint8_t *hb, uint64_t nonce, uint8_t out[32], int *fixed)
+{
+  uint32_t H[8];
+  for (int i = 0; i < 8; i++)
+    H[i] = ((uint32_t)hb[4 * i] << 24) | ((uint32_t)hb[4 * i + 1] << 16) | ((uint32_t)hb[4 * i + 2] << 8) | hb[4 * i + 3];
+  double hashMod = (double)(H[0] ^ H[1] ^ H[2] ^ H[3] ^ H[4] ^ H[5] ^ H[6] ^ H[7]);
+  double nonceMod = (double)(nonce & 0xFF);
+  uint32_t p[4][16];
+  int e[4][16];
+  for (int r = 0; r < 4; r++)
+  {
+    int sb = r == 0;
+    for (int g = 0; g < 16; g++)
+    {
+      p[r][g] = fast_row(mat, hb, hashMod, nonceMod, 16 * r + g, sb, &e[r][g]);
+      sb = e[r][g];
+    }
+  }
+  *fixed = 0;
+  uint32_t v0 = hb[0] >> 4;
+  int mm = 0;
+  for (int r = 1; r < 4; r++)
+    mm |= e[r - 1][15] && v0 != 0;
+  if (mm)
+  {
+    *fixed = 1;
+    int e0[4], ch = 0;
+    uint32_t p0[4];
+    for (int r = 0; r < 4; r++)
+    {
+      p0[r] = fast_row(mat, hb, hashMod, nonceMod, 16 * r, r == 0 ? 1 : e[r - 1][15], &e0[r]);
+      ch |= e0[r] != e[r][0];
+    }
+    for (int r = 0; r < 4; r++)
+      p[r][0] = p0[r];
+    if (ch)
+    {
+      *fixed = 2;
+      for (int r = 0; r < 4; r++)
+      {
+        int e1;
+        p[r][1] = fast_row(mat, hb, hashMod, nonceMod, 16 * r + 1, e0[r], &e1);
+      }
+    }
+  }
+  for (int r = 0; r < 4; r++)
+    for (int m = 0; m < 8; m++)
+      out[8 * r + m] = hb[8 * r + m] ^ (uint8_t)((p[r][2 * m] + p[r][2 * m + 1]) & 0xFF);
+}
+
+static int cmd_hashes4(long n, int with_ref);
 static uint64_t splitmix64(uint64_t *x)
 {
   uint64_t z = (*x += 0x9E3779B97F4A7C15ULL);
@@ -268,12 +352,54 @@ static int cmd_hashes(long n)
   return 0;
 }
 
+/* hashes4 N [ref]: the four-row path against the one-row fast path (the
+ * error the chain-start guess adds) and, with "ref", against the reference. */
+static int cmd_hashes4(long n, int with_ref)
+{
+  uint64_t rng = 0xC0FFEEULL;
+  long wrong_fast = 0, wrong_ref = 0, fix1 = 0, fix2 = 0;
+  make_jobs();
+  for (int job = 0; job < 8; job++)
+  {
+    fast_table(g_mat[job]);
+    long per = n / 8 + (job < n % 8);
+    for (long i = 0; i < per; i++)
+    {
+      uint8_t hb[32], a[32], b[32], c[32];
+      for (int q = 0; q < 4; q++)
+      {
+        uint64_t r = splitmix64(&rng);
+        memcpy(hb + 8 * q, &r, 8);
+      }
+      uint64_t nonce = splitmix64(&rng);
+      int fx;
+      fast_scaled(g_mat[job], hb, nonce, b);
+      fast_scaled_r4(g_mat[job], hb, nonce, c, &fx);
+      fix1 += fx >= 1;
+      fix2 += fx == 2;
+      wrong_fast += memcmp(b, c, 32) != 0;
+      if (with_ref)
+      {
+        ref_scaled(g_mat[job], hb, nonce, a);
+        wrong_ref += memcmp(a, c, 32) != 0;
+      }
+    }
+  }
+  printf("four-row path: %ld of %ld differ from the one-row fast path (%.4f%%); fix-up group 0 in %.2f%%, group 1 in %.3f%%\n",
+         wrong_fast, n, 100.0 * wrong_fast / (n ? n : 1), 100.0 * fix1 / (n ? n : 1), 100.0 * fix2 / (n ? n : 1));
+  if (with_ref)
+    printf("four-row path: %ld differ from the reference (%.4f%%)\n", wrong_ref, 100.0 * wrong_ref / (n ? n : 1));
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
+  if (argc >= 3 && strcmp(argv[1], "hashes4") == 0)
+    return cmd_hashes4(atol(argv[2]), argc >= 4 && strcmp(argv[3], "ref") == 0);
   if (argc >= 3 && strcmp(argv[1], "terms") == 0)
     return cmd_terms(atol(argv[2]));
   if (argc >= 3 && strcmp(argv[1], "hashes") == 0)
     return cmd_hashes(atol(argv[2]));
-  fprintf(stderr, "usage: model terms N | model hashes N\n");
+  fprintf(stderr, "usage: model terms N | model hashes N | model hashes4 N [ref]\n");
   return 2;
 }
