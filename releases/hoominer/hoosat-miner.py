@@ -5,6 +5,7 @@
 * Captures the miner's console output into a Log tab, optionally also into daily log files.
 * Polls the miner HTTP API (GET http://127.0.0.1:<api-port>/gpu) for live statistics.
 * Watchdog: restarts the miner when the hashrate stalls, no shares arrive, or on a schedule.
+* Picks up a miner left running by a launcher that crashed (Windows), instead of starting a second one.
 
 Launcher command line:
     --start            start mining right away
@@ -422,23 +423,184 @@ def find_free_port(start: int) -> int | None:
     return None
 
 
-def list_miner_processes() -> list[tuple[int, str]]:
-    """Running hoominer processes as (pid, executable path). Windows only."""
+def _query_miner_processes() -> list[tuple[int, int, str, str]]:
+    """Running hoominer processes as (pid, parent pid, executable path, command line). Windows only."""
     if os.name != "nt":
         return []
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='hoominer.exe'\" | "
-          "ForEach-Object { \"$($_.ProcessId)|$($_.ExecutablePath)\" }")
+    ps = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+          "Get-CimInstance Win32_Process -Filter \"Name='hoominer.exe'\" | ForEach-Object { "
+          "\"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.ExecutablePath)`t$($_.CommandLine)\" }")
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True,
-                             timeout=15, creationflags=_no_window_flags()).stdout.decode(errors="replace")
+                             timeout=15, creationflags=_no_window_flags()).stdout.decode("utf-8", errors="replace")
     except Exception:
         return []
     procs = []
     for line in out.splitlines():
-        pid, _, path = line.strip().partition("|")
-        if pid.isdigit():
-            procs.append((int(pid), path))
+        fields = line.strip().split("\t", 3)
+        if len(fields) == 4 and fields[0].isdigit() and fields[1].isdigit():
+            procs.append((int(fields[0]), int(fields[1]), fields[2], fields[3]))
     return procs
+
+
+def list_miner_processes() -> list[tuple[int, str]]:
+    """Running hoominer processes as (pid, executable path). Windows only."""
+    return [(pid, path) for pid, _ppid, path, _cmdline in _query_miner_processes()]
+
+
+# ---------------------------------------------------------------------------
+# Picking up a miner left running by a launcher that crashed (Windows)
+# ---------------------------------------------------------------------------
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _k32.CloseHandle.restype = wintypes.BOOL
+    _k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    _k32.WaitForSingleObject.restype = wintypes.DWORD
+    _k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    _k32.GetExitCodeProcess.restype = wintypes.BOOL
+    _k32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    _k32.TerminateProcess.restype = wintypes.BOOL
+    _k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    _k32.GetProcessTimes.restype = wintypes.BOOL
+    _k32.LocalFree.argtypes = (ctypes.c_void_p,)
+    _k32.LocalFree.restype = ctypes.c_void_p
+    _shell32 = ctypes.WinDLL("shell32")
+    _shell32.CommandLineToArgvW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int))
+    _shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+
+_PROCESS_TERMINATE = 0x0001
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_SYNCHRONIZE = 0x00100000
+_WAIT_OBJECT_0 = 0
+_WAIT_TIMEOUT = 0x102
+_INFINITE = 0xFFFFFFFF
+_ERROR_ACCESS_DENIED = 5
+_FILETIME_UNIX_EPOCH = 116444736000000000  # 1970-01-01 in 100 ns ticks since 1601
+
+
+def _process_created(handle) -> float | None:
+    """Creation time of a process as a Unix timestamp."""
+    times = [wintypes.FILETIME() for _ in range(4)]
+    if not _k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+        return None
+    ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    return (ticks - _FILETIME_UNIX_EPOCH) / 1e7
+
+
+def _process_alive_since(pid: int, before: float | None) -> bool:
+    """True if process `pid` runs and was created no later than `before`
+    (a later creation time means the PID was reused by another program)."""
+    handle = _k32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == _ERROR_ACCESS_DENIED  # exists, just not ours to open
+    try:
+        if _k32.WaitForSingleObject(handle, 0) == _WAIT_OBJECT_0:
+            return False
+        created = _process_created(handle)
+        return created is None or before is None or created <= before
+    finally:
+        _k32.CloseHandle(handle)
+
+
+def _split_cmdline(cmdline: str) -> list[str]:
+    argc = ctypes.c_int()
+    argv = _shell32.CommandLineToArgvW(cmdline, ctypes.byref(argc))
+    if not argv:
+        return []
+    try:
+        return [argv[i] for i in range(argc.value)]
+    finally:
+        _k32.LocalFree(ctypes.cast(argv, ctypes.c_void_p))
+
+
+def _miner_api_port(args: list[str]) -> int | None:
+    """The API port a hoominer command line uses (src/config.c), None when the API is off."""
+    if "--api-disabled" in args:
+        return None
+    port = DEFAULT_SETTINGS["api_port"]
+    for i, arg in enumerate(args[:-1]):
+        if arg == "--api-port" and args[i + 1].isdigit():
+            port = int(args[i + 1])
+    return port
+
+
+class AdoptedProcess:
+    """A running hoominer this launcher did not start, driven through a process handle.
+    Offers the parts of subprocess.Popen the GUI uses: pid, poll, wait, terminate, kill."""
+
+    def __init__(self, pid: int, handle, cmdline: str, args: list[str], created: float | None) -> None:
+        self.pid = pid
+        self.cmdline = cmdline
+        self.args = args
+        self.created = created
+        self.api_port = _miner_api_port(args)
+        self.returncode: int | None = None
+        self._handle = handle
+
+    def poll(self) -> int | None:
+        if self.returncode is None and self._handle:
+            if _k32.WaitForSingleObject(self._handle, 0) == _WAIT_OBJECT_0:
+                code = wintypes.DWORD()
+                _k32.GetExitCodeProcess(self._handle, ctypes.byref(code))
+                self.returncode = code.value
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        if self.poll() is None:
+            ms = _INFINITE if timeout is None else max(0, int(timeout * 1000))
+            if _k32.WaitForSingleObject(self._handle, ms) == _WAIT_TIMEOUT:
+                raise subprocess.TimeoutExpired(self.cmdline, timeout)
+        return self.poll()
+
+    def terminate(self) -> None:
+        if self.poll() is None:
+            _k32.TerminateProcess(self._handle, 1)
+
+    kill = terminate
+
+    def close(self) -> None:
+        if self._handle:
+            _k32.CloseHandle(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+
+def find_orphaned_miners() -> list[AdoptedProcess]:
+    """Mining hoominer processes from this launcher's folder whose parent process is gone,
+    i.e. left running when the launcher that started them crashed or was killed. Newest first.
+    The caller owns the returned handles. Windows only."""
+    if os.name != "nt":
+        return []
+    app_dir = os.path.normcase(os.path.abspath(_app_dir())) + os.sep
+    found = []
+    for pid, ppid, path, cmdline in _query_miner_processes():
+        if not path or not cmdline or pid == os.getpid():
+            continue
+        if not os.path.normcase(os.path.abspath(path)).startswith(app_dir):
+            continue  # some other copy of hoominer
+        args = _split_cmdline(cmdline)[1:]
+        if "--benchmark" in args or "--list-gpus" in args:
+            continue  # not a mining run; it ends by itself
+        handle = _k32.OpenProcess(_PROCESS_TERMINATE | _SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION,
+                                  False, pid)
+        if not handle:
+            continue  # gone already, or not ours to control
+        proc = AdoptedProcess(pid, handle, cmdline, args, _process_created(handle))
+        if proc.poll() is not None or _process_alive_since(ppid, proc.created):
+            proc.close()  # exited, or its launcher (or a console) still owns it
+            continue
+        found.append(proc)
+    found.sort(key=lambda p: p.created or 0, reverse=True)
+    return found
 
 
 def test_pool(url: str) -> str:
@@ -490,7 +652,7 @@ class MinerGUI:
         self.args = args
         self.events: queue.Queue = queue.Queue()
 
-        self.proc: subprocess.Popen | None = None
+        self.proc: subprocess.Popen | AdoptedProcess | None = None
         self.proc_mode = ""              # 'mining' | 'benchmark'
         self.proc_started_at = 0.0
         self.state = "idle"              # idle | starting | running | restarting
@@ -545,8 +707,10 @@ class MinerGUI:
 
         if args.minimized or self.v["start_minimized"].get():
             self.root.after(50, self.root.iconify)
-        if args.start or self.v["start_on_launch"].get():
-            self.root.after(500, self._start_on_launch)
+        # Pick up a miner left running by a launcher that crashed before starting another one.
+        start = bool(args.start or self.v["start_on_launch"].get())
+        threading.Thread(target=lambda: self.events.put(("orphans", (find_orphaned_miners(), start))),
+                         daemon=True).start()
 
     # -- variables ---------------------------------------------------------
 
@@ -1617,6 +1781,8 @@ class MinerGUI:
 
     def start_process(self, mode: str, auto: bool = False) -> None:
         if not auto and mode == "mining":
+            if self._adopt_orphan(find_orphaned_miners()):
+                return
             self._normalize_urls()
         s = self.collect_settings()
         s["gpu_ids"] = re.sub(r"\s+", "", s["gpu_ids"])
@@ -1727,23 +1893,51 @@ class MinerGUI:
             self.restart_job = None
 
     def _on_started(self, proc: subprocess.Popen, cmd: list[str], s: dict) -> None:
+        self.log(f"Started (PID {proc.pid}): {subprocess.list2cmdline(cmd)}")
+        self._track(proc, time.time(), s["api_port"] if s["api_enabled"] else None)
+
+    def _track(self, proc, started_at: float, api_port: int | None) -> None:
+        """Make `proc` the miner this launcher runs, watches and stops."""
         self.proc = proc
-        self.proc_started_at = time.time()
+        self.proc_started_at = started_at
         self.api_failed = False
         self.seen_hashrate = False
         self.zero_since = None
         self.pool_connected = False
-        self.log(f"Started (PID {proc.pid}): {subprocess.list2cmdline(cmd)}")
         if self.proc_mode == "mining":
             self._set_state("running", "Mining")
-            self.poll_port = s["api_port"] if s["api_enabled"] else None
-            if s["api_enabled"]:
-                self.tile_vars["api"].set(f"API on port {s['api_port']}")
-            else:
-                self.tile_vars["api"].set("API disabled")
+            self.poll_port = api_port
+            self.tile_vars["api"].set(f"API on port {api_port}" if api_port else "API disabled")
         else:
             self._set_state("running", "Benchmarking…")
             self.notebook.select(self.tab_log)
+
+    def _adopt_orphan(self, procs: list[AdoptedProcess]) -> bool:
+        """Take over the newest miner a crashed launcher left running. Returns True if one was adopted."""
+        if self.state != "idle" or not procs:
+            for p in procs:
+                p.close()
+            return False
+        proc = procs[0]
+        for p in procs[1:]:
+            self.log(f"Another hoominer left running by an earlier launcher is still running (PID {p.pid}).")
+            p.close()
+        self._reset_stats()
+        self.proc_mode = "mining"
+        self.user_stopped = False
+        self.planned_restart = False
+        self.bench_json_path = None
+        started = proc.created or time.time()
+        self.log(f"Picked up the miner left running by an earlier launcher (PID {proc.pid}, running since "
+                 f"{datetime.fromtimestamp(started):%Y-%m-%d %H:%M:%S}): {proc.cmdline}")
+        self.log("Its console output went to that launcher, so this log shows no miner output until the "
+                 "miner restarts. Statistics, intensity, stop and the watchdog work as usual.")
+        self._track(proc, started, proc.api_port)
+        return True
+
+    def _on_orphans(self, procs: list[AdoptedProcess], start: bool) -> None:
+        if not self._adopt_orphan(procs) and start:
+            self._start_on_launch()
 
     def _on_exit(self, code: int) -> None:
         runtime = time.time() - self.proc_started_at
@@ -2284,6 +2478,8 @@ class MinerGUI:
                     self._on_pool_test(payload)
                 elif kind == "intensity":
                     self._on_intensity_result(*payload)
+                elif kind == "orphans":
+                    self._on_orphans(*payload)
         except queue.Empty:
             pass
         if lines:
