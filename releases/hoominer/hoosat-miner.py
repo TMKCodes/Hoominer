@@ -43,7 +43,7 @@ except ImportError:  # pragma: no cover - non-Windows
     winreg = None
 
 
-HOOMINER_VERSION = "0.6.0"
+HOOMINER_VERSION = "0.7.0"
 DOWNLOAD_URL = f"https://github.com/Hoosat-Oy/hoominer/releases/download/{HOOMINER_VERSION}/hoominer-{HOOMINER_VERSION}-windows.zip"
 
 MINER_EXE = "hoominer.exe" if os.name == "nt" else "hoominer"
