@@ -672,7 +672,7 @@ int main(int argc, char **argv)
   signal(SIGPIPE, SIG_IGN);
 #endif
 
-  struct HoominerConfig *config = malloc(sizeof(struct HoominerConfig));
+  struct HoominerConfig *config = calloc(1, sizeof(struct HoominerConfig));
   config->username = "user";
   config->password = "x";
   config->algorithm = "hoohash";
@@ -746,12 +746,16 @@ int main(int argc, char **argv)
   // printf("Initialized Hashrate calculation for %d\n", display_devices_length);
 
   // Get executable's directory
-  char exe_dir_buf[1024] = {0};
 #ifdef _WIN32
+  char exe_dir_buf[1024] = {0};
   get_exe_dir(exe_dir_buf, sizeof(exe_dir_buf));
   char *exe_dir = exe_dir_buf;
 #else
-  exe_path = strdup(argv[0]);
+  // The real location: argv[0] is only "hoominer" when started through PATH,
+  // and a symlink's folder has no cubins.
+  exe_path = realpath("/proc/self/exe", NULL);
+  if (!exe_path)
+    exe_path = strdup(argv[0]);
   if (!exe_path)
   {
     fprintf(stderr, "Failed to allocate memory for executable path\n");

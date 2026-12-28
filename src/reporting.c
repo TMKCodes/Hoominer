@@ -4,7 +4,7 @@
 
 ReportingDevice *init_reporting_device(uint32_t device_id, const char *device_name)
 {
-  ReportingDevice *device = malloc(sizeof(ReportingDevice));
+  ReportingDevice *device = calloc(1, sizeof(ReportingDevice));
   if (!device)
   {
     return NULL;
@@ -33,7 +33,7 @@ ReportingDevice *init_reporting_device(uint32_t device_id, const char *device_na
 
 HashrateDisplay *init_hashrate_display(uint32_t initial_capacity)
 {
-  HashrateDisplay *hd = malloc(sizeof(HashrateDisplay));
+  HashrateDisplay *hd = calloc(1, sizeof(HashrateDisplay));
   if (!hd)
   {
     return NULL;

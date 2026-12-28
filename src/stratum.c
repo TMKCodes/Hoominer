@@ -22,7 +22,7 @@ long get_memory_usage()
 
 StratumContext *init_stratum_context()
 {
-  StratumContext *ctx = malloc(sizeof(StratumContext));
+  StratumContext *ctx = calloc(1, sizeof(StratumContext));
   if (!ctx)
   {
     fprintf(stderr, "Failed to allocate StratumContext\n");
