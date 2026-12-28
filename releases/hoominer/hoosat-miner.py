@@ -5,6 +5,7 @@
 * Captures the miner's console output into a Log tab, optionally also into daily log files.
 * Polls the miner HTTP API (GET http://127.0.0.1:<api-port>/gpu) for live statistics.
 * Watchdog: restarts the miner when the hashrate stalls, no shares arrive, or on a schedule.
+* Follows the light or dark theme and accent color of the OS, also when it changes while running.
 * Picks up a miner left running by a launcher that crashed (Windows), instead of starting a second one.
 
 Launcher command line:
@@ -44,6 +45,8 @@ except ImportError:  # pragma: no cover - non-Windows
 
 HOOMINER_VERSION = "0.6.0"
 DOWNLOAD_URL = f"https://github.com/Hoosat-Oy/hoominer/releases/download/{HOOMINER_VERSION}/hoominer-{HOOMINER_VERSION}-windows.zip"
+
+MINER_EXE = "hoominer.exe" if os.name == "nt" else "hoominer"
 
 APP_TITLE = "Hoosat Miner"
 STATS_POLL_SECONDS = 2.0
@@ -122,19 +125,32 @@ LAUNCHER_KEYS = {"auto_restart", "watchdog_enabled", "watchdog_minutes", "no_sha
                  "restart_hours", "start_on_launch", "start_minimized", "log_to_file"}
 PROFILE_KEYS = [k for k in DEFAULT_SETTINGS if k not in LAUNCHER_KEYS]
 
-# Chart styling: one series plus a muted average reference, light surface.
-CHART_SURFACE = "#ffffff"
-CHART_LINE = "#257de0"
-CHART_GRID = "#ebebeb"
-CHART_TEXT = "#191919"
-CHART_TEXT_MUTED = "#666666"
-CHART_REFERENCE = "#9c9c9c"
-LOG_ERROR_COLOR = "#c62828"
-LOG_GUI_COLOR = "#1757ac"
-LOG_MATCH_BG = "#ffe58a"
-STATUS_OK = "#2e7d32"
-STATUS_WARN = "#b26a00"
-STATUS_BAD = "#c62828"
+# Colors for each OS theme. "window" to "accent" style the widgets, the rest is
+# drawn by the launcher itself.
+PALETTES = {
+    "light": {
+        "window": "#f3f3f3", "field": "#ffffff", "field_disabled": "#f0f0f0", "button": "#fdfdfd",
+        "button_active": "#e6eef7", "border": "#bfbfbf", "text": "#191919", "text_muted": "#666666",
+        "text_disabled": "#6d6d6d", "accent": "#257de0",
+        "chart_surface": "#ffffff", "chart_line": "#257de0", "chart_grid": "#ebebeb",
+        "chart_reference": "#9c9c9c", "hover_border": "#cccccc",
+        "log_surface": "#fbfbfb", "log_error": "#c62828", "log_gui": "#1757ac",
+        "log_match": "#ffe58a", "log_current": "#ffb74d",
+        "ok": "#2e7d32", "warn": "#b26a00", "bad": "#c62828",
+    },
+    "dark": {
+        "window": "#202326", "field": "#141618", "field_disabled": "#1b1e20", "button": "#2f3337",
+        "button_active": "#3b4147", "border": "#4b5157", "text": "#f2f2f2", "text_muted": "#a1a9b1",
+        "text_disabled": "#8a9198", "accent": "#3d8ee6",
+        "chart_surface": "#141618", "chart_line": "#5aa9f5", "chart_grid": "#2b2f33",
+        "chart_reference": "#7d858c", "hover_border": "#4b5157",
+        "log_surface": "#141618", "log_error": "#ff8a80", "log_gui": "#82b8f5",
+        "log_match": "#665200", "log_current": "#9a5b00",
+        "ok": "#7bd17f", "warn": "#f0b355", "bad": "#ff8a80",
+    },
+}
+# How often to look for a changed OS theme. Linux starts a helper program for it.
+THEME_POLL_SECONDS = 2.0 if os.name == "nt" else 10.0
 
 
 # ---------------------------------------------------------------------------
@@ -214,8 +230,8 @@ def _find_exe(search_root: str, exe_name: str) -> str:
 
 
 def local_miner_exe() -> str | None:
-    """hoominer.exe that is already on disk (local build or extracted release), without downloading."""
-    local_exe = os.path.join(_app_dir(), "hoominer.exe")
+    """The miner that is already on disk (local build or extracted release), without downloading."""
+    local_exe = os.path.join(_app_dir(), MINER_EXE)
     if os.path.isfile(local_exe):
         return local_exe
     extract_dir = os.path.join(_app_dir(), f"hoominer-{HOOMINER_VERSION}", "extracted")
@@ -228,11 +244,13 @@ def local_miner_exe() -> str | None:
 
 
 def resolve_miner_exe() -> str:
-    """Prefer a locally built hoominer.exe next to this launcher (e.g. copied there by
-    windows-clean-build.bat); only fall back to the downloaded release otherwise."""
-    local_exe = os.path.join(_app_dir(), "hoominer.exe")
+    """Prefer the miner next to this launcher (e.g. copied there by windows-clean-build.bat);
+    only fall back to the downloaded release otherwise (Windows only)."""
+    local_exe = os.path.join(_app_dir(), MINER_EXE)
     if os.path.isfile(local_exe):
         return local_exe
+    if os.name != "nt":
+        raise FileNotFoundError(f"{MINER_EXE} not found in {_app_dir()}. Keep this launcher in the miner's folder.")
     cache_dir = _get_cache_dir()
     zip_path = os.path.join(cache_dir, f"hoominer-{HOOMINER_VERSION}-windows.zip")
     extract_dir = os.path.join(cache_dir, "extracted")
@@ -635,11 +653,91 @@ def _no_window_flags() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
+def _child_env() -> dict[str, str] | None:
+    """Environment for programs started from here. The frozen Linux launcher runs with
+    LD_LIBRARY_PATH set to its own bundled libraries, which other programs must not load."""
+    if os.name == "nt" or not getattr(sys, "frozen", False):
+        return None  # inherit
+    env = dict(os.environ)
+    original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+    env.pop("LD_LIBRARY_PATH", None)
+    if original:
+        env["LD_LIBRARY_PATH"] = original
+    return env
+
+
+# ---------------------------------------------------------------------------
+# OS theme (light or dark, accent color)
+# ---------------------------------------------------------------------------
+
+def _luminance(color: str) -> float:
+    """Perceived brightness of "#rrggbb", 0 to 1."""
+    red, green, blue = (int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    return 0.299 * red + 0.587 * green + 0.114 * blue
+
+
+def _run_query(*cmd: str) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=2, text=True, env=_child_env(),
+                              stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return ""  # not installed, or no desktop session
+
+
+def _windows_theme() -> tuple[str, str | None]:
+    def read(key: str, name: str) -> int | None:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                return int(winreg.QueryValueEx(k, name)[0])
+        except (OSError, ValueError, TypeError):
+            return None  # Windows versions without a dark mode
+    light = read(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme")
+    accent = read(r"Software\Microsoft\Windows\DWM", "AccentColor")  # 0xAABBGGRR
+    color = None
+    if accent is not None:
+        color = f"#{accent & 0xff:02x}{accent >> 8 & 0xff:02x}{accent >> 16 & 0xff:02x}"
+    return "dark" if light == 0 else "light", color
+
+
+def _linux_theme() -> tuple[str, str | None]:
+    # The desktop portal: GNOME, KDE and most others.
+    out = _run_query("gdbus", "call", "--session", "--timeout", "2", "--dest", "org.freedesktop.portal.Desktop",
+                     "--object-path", "/org/freedesktop/portal/desktop",
+                     "--method", "org.freedesktop.portal.Settings.ReadAll", "['org.freedesktop.appearance']")
+    accent = None
+    m = re.search(r"'accent-color': <\(([\d.]+), ([\d.]+), ([\d.]+)\)>", out)
+    if m and all(0 <= float(v) <= 1 for v in m.groups()):  # out of range means "not set"
+        accent = "#" + "".join(f"{round(float(v) * 255):02x}" for v in m.groups())
+    m = re.search(r"'color-scheme': <uint32 (\d)>", out)
+    if m and m.group(1) in "12":
+        return "dark" if m.group(1) == "1" else "light", accent
+    # Older desktops (Ubuntu 20.04): KDE's window color, or the name of the GTK theme.
+    if "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", ""):
+        config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+        try:
+            with open(os.path.join(config, "kdeglobals"), encoding="utf-8", errors="replace") as f:
+                m = re.search(r"^\[Colors:Window\]\n(?:[^\[].*\n|\n)*?BackgroundNormal=(\d+),(\d+),(\d+)", f.read(), re.M)
+        except OSError:
+            m = None
+        if m:
+            window = "#" + "".join(f"{min(int(v), 255):02x}" for v in m.groups())
+            return "dark" if _luminance(window) < 0.5 else "light", accent
+    gtk_theme = os.environ.get("GTK_THEME") or _run_query("gsettings", "get", "org.gnome.desktop.interface", "gtk-theme")
+    return "dark" if "dark" in gtk_theme.lower() else "light", accent
+
+
+def detect_os_theme() -> tuple[str, str | None]:
+    """("light" or "dark", accent color or None) as set in the OS."""
+    if os.name == "nt":
+        return _windows_theme()
+    return _linux_theme()
+
+
 def _open_path(path: str) -> None:
     if os.name == "nt":
         os.startfile(path)  # noqa: S606 - opens a folder in Explorer
     else:
-        subprocess.Popen(["xdg-open", path])
+        subprocess.Popen(["xdg-open", path], env=_child_env())
 
 
 # ---------------------------------------------------------------------------
@@ -698,7 +796,9 @@ class MinerGUI:
         self._load_settings()
         self._update_preview()
 
+        self._apply_theme(*self.theme)  # now that all widgets exist
         threading.Thread(target=self._poll_loop, daemon=True).start()
+        threading.Thread(target=self._theme_loop, daemon=True).start()
         self.root.after(150, self._pump)
         self.root.after(1000, self._tick)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -835,22 +935,13 @@ class MinerGUI:
         root.columnconfigure(0, weight=1)
         root.rowconfigure(0, weight=1)
 
-        style = ttk.Style()
-        try:
-            style.theme_use("vista")
-        except tk.TclError:
-            pass
         base = tkfont.nametofont("TkDefaultFont")
         self.font_tile = base.copy()
         self.font_tile.configure(size=max(13, base.cget("size") + 5), weight="bold")
         self.font_small = base.copy()
         self.font_small.configure(size=max(7, base.cget("size") - 1))
-        style.configure("Hint.TLabel", foreground=CHART_TEXT_MUTED, font=self.font_small)
-        style.configure("Tile.TLabel", font=self.font_tile)
-        style.configure("TileCaption.TLabel", foreground=CHART_TEXT_MUTED)
-        style.configure("Ok.TLabel", foreground=STATUS_OK)
-        style.configure("Warn.TLabel", foreground=STATUS_WARN)
-        style.configure("Bad.TLabel", foreground=STATUS_BAD)
+        self._apply_theme(*detect_os_theme())
+        root.bind_class("Toplevel", "<Map>", lambda e: self._theme_title_bar(e.widget), add="+")
 
         main = ttk.Frame(root, padding=10)
         main.grid(row=0, column=0, sticky="nsew")
@@ -888,6 +979,169 @@ class MinerGUI:
         self.progress.grid_remove()
         self.start_button = ttk.Button(footer, text="Start Mining", command=self.on_start_stop, width=16)
         self.start_button.grid(row=0, column=3, sticky="e")
+
+    # -- OS theme ----------------------------------------------------------
+
+    def _apply_theme(self, mode: str, accent: str | None) -> None:
+        """Color everything for the OS theme. Called at startup and when the OS setting changes."""
+        self.theme = (mode, accent)
+        self.colors = c = dict(PALETTES[mode])
+        # An accent too close to the background would make selections invisible.
+        if accent and abs(_luminance(accent) - _luminance(c["field"])) > 0.15:
+            c["accent"] = accent
+        c["accent_text"] = "#000000" if _luminance(c["accent"]) > 0.6 else "#ffffff"
+
+        style = ttk.Style()
+        native = False
+        if mode == "light":
+            try:
+                style.theme_use("vista")  # the native Windows look, which has no dark version
+                native = True
+            except tk.TclError:
+                pass
+        if native:
+            c.update(window="SystemButtonFace", button_active="SystemButtonFace", field="SystemWindow",
+                     text="SystemWindowText", accent="SystemHighlight", accent_text="SystemHighlightText")
+        else:
+            style.theme_use("clam")
+            self._style_clam(style, c)
+        # Styles belong to the ttk theme in use, so these are set again after each change.
+        style.configure("Hint.TLabel", foreground=c["text_muted"], font=self.font_small)
+        style.configure("Tile.TLabel", font=self.font_tile)
+        style.configure("TileCaption.TLabel", foreground=c["text_muted"])
+        style.configure("Ok.TLabel", foreground=c["ok"])
+        style.configure("Warn.TLabel", foreground=c["warn"])
+        style.configure("Bad.TLabel", foreground=c["bad"])
+        self._theme_classic_widgets(c, native)
+
+    @staticmethod
+    def _style_clam(style: ttk.Style, c: dict[str, str]) -> None:
+        style.configure(".", background=c["window"], foreground=c["text"], fieldbackground=c["field"],
+                        troughcolor=c["field"], bordercolor=c["border"], lightcolor=c["window"],
+                        darkcolor=c["window"], insertcolor=c["text"], arrowcolor=c["text"], focuscolor=c["accent"],
+                        selectbackground=c["accent"], selectforeground=c["accent_text"])
+        style.map(".", foreground=[("disabled", c["text_disabled"])], background=[("disabled", c["window"])],
+                  arrowcolor=[("disabled", c["text_disabled"])])
+        for name in ("TButton", "TMenubutton"):
+            style.configure(name, background=c["button"], lightcolor=c["button"], darkcolor=c["button"], padding=3)
+            shades = [("disabled", c["window"]), ("active", c["button_active"])]
+            style.map(name, background=shades, lightcolor=shades, darkcolor=shades,
+                      bordercolor=[("focus", c["accent"])])
+        for name in ("TEntry", "TCombobox", "TSpinbox"):
+            fields = [("disabled", c["field_disabled"]), ("readonly", c["field"])]
+            style.configure(name, background=c["button"], lightcolor=c["field"], darkcolor=c["field"])
+            style.map(name, fieldbackground=fields, background=[("disabled", c["window"]), ("active", c["button_active"])],
+                      foreground=[("disabled", c["text_disabled"])], bordercolor=[("focus", c["accent"])],
+                      lightcolor=[("disabled", c["field_disabled"])], darkcolor=[("disabled", c["field_disabled"])])
+        # A read-only combobox would otherwise show its value as selected text.
+        style.map("TCombobox", selectbackground=[("readonly", c["field"]), ("disabled", c["field_disabled"])],
+                  selectforeground=[("disabled", c["text_disabled"]), ("readonly", c["text"])])
+        # clam marks a checked box with an X, which reads as "off": use the default theme's check mark.
+        if "Check.indicator" not in style.element_names():
+            style.element_create("Check.indicator", "from", "default", "Checkbutton.indicator")
+        style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+            ("Check.indicator", {"side": "left", "sticky": ""}),
+            ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
+                ("Checkbutton.label", {"sticky": "nswe"})]})]})])
+        style.configure("TCheckbutton", indicatormargin=(0, 0, 6, 0))
+        for name in ("TCheckbutton", "TRadiobutton"):
+            style.configure(name, indicatorbackground=c["field"], indicatorforeground=c["accent_text"],
+                            upperbordercolor=c["border"], lowerbordercolor=c["border"])
+            style.map(name, background=[("active", c["window"])],
+                      indicatorbackground=[("disabled", c["field_disabled"]), ("selected", c["accent"])],
+                      indicatorforeground=[("disabled", c["text_disabled"]), ("selected", c["accent_text"])])
+        style.configure("TNotebook.Tab", background=c["window"], padding=(8, 2))
+        style.map("TNotebook.Tab", background=[("selected", c["button"]), ("active", c["button_active"])],
+                  lightcolor=[("selected", c["accent"])])
+        style.configure("TLabelframe", labeloutside=False, labelmargins=(8, 0, 8, 0))
+        style.configure("TScale", background=c["accent"], lightcolor=c["accent"], darkcolor=c["accent"], gripcount=0)
+        style.map("TScale", background=[("disabled", c["border"]), ("active", c["accent"])])
+        style.configure("TProgressbar", background=c["accent"], lightcolor=c["accent"], darkcolor=c["accent"])
+        style.configure("TScrollbar", background=c["button"], lightcolor=c["button"], darkcolor=c["button"])
+        style.map("TScrollbar", background=[("disabled", c["window"]), ("active", c["button_active"])])
+        style.configure("Treeview", background=c["field"], lightcolor=c["field"], darkcolor=c["field"])
+        style.map("Treeview", background=[("selected", c["accent"])], foreground=[("selected", c["accent_text"])])
+        style.configure("Treeview.Heading", background=c["button"], lightcolor=c["button"], darkcolor=c["button"])
+        style.map("Treeview.Heading", background=[("active", c["button_active"])])
+
+    def _theme_classic_widgets(self, c: dict[str, str], native: bool) -> None:
+        """Plain Tk widgets do not use ttk styles: color the ones that exist and the defaults for new ones."""
+        root = self.root
+        field = {"background": c["field"], "foreground": c["text"], "selectBackground": c["accent"],
+                 "selectForeground": c["accent_text"]}
+        window = {"background": c["window"], "foreground": c["text"]}
+        defaults = {
+            "Toplevel": {"background": c["window"]}, "Dialog": {"background": c["window"]},
+            "Frame": {"background": c["window"]}, "Label": window,
+            "Button": {**window, "activeBackground": c["button_active"], "activeForeground": c["text"],
+                       "highlightBackground": c["window"]},
+            "Entry": {**field, "insertBackground": c["text"], "highlightBackground": c["window"]},
+            "TCombobox*Listbox": field,
+        }
+        for widget, options in defaults.items():
+            for option, value in options.items():
+                root.option_add(f"*{widget}.{option}", value)
+
+        def visit(widget: tk.Misc) -> None:
+            if isinstance(widget, (tk.Tk, tk.Toplevel)):
+                widget.configure(background=c["window"])
+                self._theme_title_bar(widget)
+            elif isinstance(widget, ttk.Combobox):
+                popdown = root.tk.call("ttk::combobox::PopdownWindow", widget)
+                root.tk.call(f"{popdown}.f.l", "configure", *(
+                    part for option, value in field.items() for part in (f"-{option.lower()}", value)))
+            elif isinstance(widget, tk.Text):
+                widget.configure(insertbackground=c["text"], selectbackground=c["accent"],
+                                 selectforeground=c["accent_text"], highlightbackground=c["border"],
+                                 highlightcolor=c["accent"], highlightthickness=0 if native else 1,
+                                 relief="sunken" if native else "flat")
+            for child in widget.winfo_children():
+                visit(child)
+        visit(root)
+        # At startup the widgets below do not exist yet; they are colored when they are built.
+        if hasattr(self, "stratum_text"):
+            self._color_text_input(self.stratum_text)
+        if hasattr(self, "log_text"):
+            self._color_log()
+        if hasattr(self, "chart"):
+            self.chart.configure(background=c["chart_surface"])
+            self._draw_chart()
+
+    def _color_text_input(self, widget: tk.Text) -> None:
+        enabled = str(widget.cget("state")) == "normal"
+        widget.configure(background=self.colors["field" if enabled else "field_disabled"],
+                         foreground=self.colors["text" if enabled else "text_disabled"])
+
+    def _color_log(self) -> None:
+        c = self.colors
+        self.log_text.configure(background=c["log_surface"], foreground=c["text"])
+        self.log_text.tag_configure("error", foreground=c["log_error"])
+        self.log_text.tag_configure("gui", foreground=c["log_gui"])
+        self.log_text.tag_configure("match", background=c["log_match"])
+        self.log_text.tag_configure("current", background=c["log_current"])
+
+    def _theme_title_bar(self, window: tk.Misc) -> None:
+        """Windows draws the title bar itself and has to be told to make it dark."""
+        if os.name != "nt" or not isinstance(window, (tk.Tk, tk.Toplevel)):
+            return
+        try:
+            window.update_idletasks()
+            handle = ctypes.windll.user32.GetParent(wintypes.HWND(window.winfo_id()))
+            dark = ctypes.c_int(self.theme[0] == "dark")
+            # DWMWA_USE_IMMERSIVE_DARK_MODE; fails harmlessly before Windows 10 20H1
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(handle), 20, ctypes.byref(dark),
+                                                       ctypes.sizeof(dark))
+        except (OSError, AttributeError, tk.TclError):
+            pass
+
+    def _theme_loop(self) -> None:
+        """Background thread: report a changed OS theme to the GUI thread."""
+        known = self.theme
+        while not self.poll_stop.wait(THEME_POLL_SECONDS):
+            theme = detect_os_theme()
+            if theme != known:
+                known = theme
+                self.events.put(("theme", theme))
 
     def _reg(self, widget: tk.Widget, readonly_combo: bool = False) -> tk.Widget:
         """Register an input so it gets disabled while the miner runs."""
@@ -1053,7 +1307,7 @@ class MinerGUI:
         self._hint(gpu, "auto = tune once per GPU/driver", row=2, column=2, sticky="w")
         file_row(gpu, 3, "Tune cache file", "gpu_tune_file", "Auto-tune cache",
                  (("JSON files", "*.json"), ("All files", "*.*")))
-        self._hint(gpu, "Empty = hoominer-tune.json next to hoominer.exe", row=4, column=1, columnspan=2,
+        self._hint(gpu, f"Empty = hoominer-tune.json next to {MINER_EXE}", row=4, column=1, columnspan=2,
                    sticky="w", padx=(6, 0))
         self._reg(ttk.Checkbutton(gpu, text="Exact FP64 kernel (Hoohash / Pepepow, --hoohash-exact)",
                                   variable=self.v["hoohash_exact"])).grid(
@@ -1232,7 +1486,7 @@ class MinerGUI:
         window_combo.bind("<<ComboboxSelected>>", lambda _e: self._draw_chart())
         ttk.Button(bar, text="Export CSV…", command=self._export_csv).pack(side="right")
         ttk.Label(bar, textvariable=self.tile_vars["api"], style="Hint.TLabel").pack(side="right", padx=(0, 10))
-        self.chart = tk.Canvas(chart_frame, background=CHART_SURFACE, highlightthickness=0, height=200)
+        self.chart = tk.Canvas(chart_frame, highlightthickness=0, height=200)
         self.chart.grid(row=1, column=0, sticky="nsew", pady=(6, 0))
         self.chart.bind("<Configure>", lambda _e: self._draw_chart())
         self.chart.bind("<Motion>", self._on_chart_motion)
@@ -1278,12 +1532,9 @@ class MinerGUI:
             row=0, column=4, padx=(8, 0))
 
         mono = tkfont.nametofont("TkFixedFont")
-        self.log_text = tk.Text(tab, wrap="none", state="disabled", font=mono, background="#fbfbfb")
+        self.log_text = tk.Text(tab, wrap="none", state="disabled", font=mono)
         self.log_text.grid(row=1, column=0, sticky="nsew")
-        self.log_text.tag_configure("error", foreground=LOG_ERROR_COLOR)
-        self.log_text.tag_configure("gui", foreground=LOG_GUI_COLOR)
-        self.log_text.tag_configure("match", background=LOG_MATCH_BG)
-        self.log_text.tag_configure("current", background="#ffb74d")
+        self._color_log()
         ys = ttk.Scrollbar(tab, orient="vertical", command=self.log_text.yview)
         ys.grid(row=1, column=1, sticky="ns")
         xs = ttk.Scrollbar(tab, orient="horizontal", command=self.log_text.xview)
@@ -1514,7 +1765,7 @@ class MinerGUI:
 
     def _update_preview(self) -> None:
         try:
-            cmd = build_command("hoominer.exe", self.collect_settings())
+            cmd = build_command(MINER_EXE, self.collect_settings())
             self.preview_var.set(subprocess.list2cmdline(cmd))
         except ValueError as e:
             self.preview_var.set(f"Invalid extra arguments: {e}")
@@ -1529,9 +1780,8 @@ class MinerGUI:
                 if w in self.readonly_combos:
                     w.configure(state="readonly" if enabled else "disabled")
                 elif isinstance(w, tk.Text):  # plain Tk widget: no themed disabled look
-                    w.configure(state="normal" if enabled else "disabled",
-                                background="#ffffff" if enabled else "#f0f0f0",
-                                foreground="#000000" if enabled else "#6d6d6d")
+                    w.configure(state="normal" if enabled else "disabled")
+                    self._color_text_input(w)
                 else:
                     w.configure(state="normal" if enabled else "disabled")
             except tk.TclError:
@@ -1750,7 +2000,7 @@ class MinerGUI:
                 messagebox.showerror(APP_TITLE, f"{label} not found:\n\n{s[key]}")
                 return False
         try:
-            build_command("hoominer.exe", s, mode)
+            build_command(MINER_EXE, s, mode)
         except ValueError as e:
             messagebox.showerror(APP_TITLE, f"Could not parse extra arguments: {e}")
             return False
@@ -1846,7 +2096,7 @@ class MinerGUI:
             cmd = build_command(exe, s, mode, bench_json)
             proc = subprocess.Popen(
                 cmd, cwd=os.path.dirname(exe), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL, creationflags=_no_window_flags())
+                stdin=subprocess.DEVNULL, env=_child_env(), creationflags=_no_window_flags())
         except Exception as e:
             self.events.put(("start_failed", str(e)))
             return
@@ -2018,7 +2268,7 @@ class MinerGUI:
             exe = resolve_miner_exe()
             cmd = build_command(exe, s, "list")
             result = subprocess.run(cmd, cwd=os.path.dirname(exe), capture_output=True, timeout=180,
-                                    stdin=subprocess.DEVNULL, creationflags=_no_window_flags())
+                                    stdin=subprocess.DEVNULL, env=_child_env(), creationflags=_no_window_flags())
             output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
             self.events.put(("gpus", (cmd, output)))
         except Exception as e:
@@ -2384,7 +2634,7 @@ class MinerGUI:
         self.chart_points = []
         if len(raw) < 2:
             c.create_text(w / 2, h / 2, text="Waiting for statistics from the miner API…",
-                          fill=CHART_TEXT_MUTED)
+                          fill=self.colors["text_muted"])
             return
         points = self._downsample(raw, max(2, pw // 2))
         average = sum(v for _, v in raw) / len(raw)
@@ -2392,22 +2642,22 @@ class MinerGUI:
         ymax = nice_ceiling(max(v for _, v in points) * 1.1)
         for i in range(5):
             y = top + ph - ph * i / 4
-            c.create_line(left, y, left + pw, y, fill=CHART_GRID)
+            c.create_line(left, y, left + pw, y, fill=self.colors["chart_grid"])
             c.create_text(left - 8, y, text=format_hashrate(ymax * i / 4), anchor="e",
-                          fill=CHART_TEXT_MUTED, font=self.font_small)
+                          fill=self.colors["text_muted"], font=self.font_small)
 
         t0, t1 = points[0][0], points[-1][0]
         span = max(t1 - t0, 1e-6)
         for frac, anchor in ((0, "nw"), (0.5, "n"), (1, "ne")):
             t = t0 + span * frac
             c.create_text(left + pw * frac, top + ph + 6, text=datetime.fromtimestamp(t).strftime("%H:%M:%S"),
-                          anchor=anchor, fill=CHART_TEXT_MUTED, font=self.font_small)
+                          anchor=anchor, fill=self.colors["text_muted"], font=self.font_small)
 
         if average > 0:
             ya = top + ph - ph * (average / ymax)
-            c.create_line(left, ya, left + pw, ya, fill=CHART_REFERENCE, dash=(4, 3))
+            c.create_line(left, ya, left + pw, ya, fill=self.colors["chart_reference"], dash=(4, 3))
             c.create_text(left + 4, ya - 2, text=f"avg {format_hashrate(average)}", anchor="sw",
-                          fill=CHART_TEXT_MUTED, font=self.font_small)
+                          fill=self.colors["text_muted"], font=self.font_small)
 
         coords = []
         for t, v in points:
@@ -2415,9 +2665,9 @@ class MinerGUI:
             y = top + ph - ph * (v / ymax)
             coords.extend((x, y))
             self.chart_points.append((x, y, t, v))
-        c.create_line(*coords, fill=CHART_LINE, width=2, capstyle="round", joinstyle="round")
+        c.create_line(*coords, fill=self.colors["chart_line"], width=2, capstyle="round", joinstyle="round")
         x, y = coords[-2], coords[-1]
-        c.create_oval(x - 5, y - 5, x + 5, y + 5, fill=CHART_LINE, outline=CHART_SURFACE, width=2)
+        c.create_oval(x - 5, y - 5, x + 5, y + 5, fill=self.colors["chart_line"], outline=self.colors["chart_surface"], width=2)
 
     def _on_chart_motion(self, event) -> None:
         c = self.chart
@@ -2425,17 +2675,17 @@ class MinerGUI:
         if not self.chart_points:
             return
         x, y, t, v = min(self.chart_points, key=lambda p: abs(p[0] - event.x))
-        c.create_line(x, 12, x, c.winfo_height() - 24, fill=CHART_REFERENCE, dash=(2, 2), tags="hover")
-        c.create_oval(x - 5, y - 5, x + 5, y + 5, fill=CHART_LINE, outline=CHART_SURFACE, width=2, tags="hover")
+        c.create_line(x, 12, x, c.winfo_height() - 24, fill=self.colors["chart_reference"], dash=(2, 2), tags="hover")
+        c.create_oval(x - 5, y - 5, x + 5, y + 5, fill=self.colors["chart_line"], outline=self.colors["chart_surface"], width=2, tags="hover")
         label = f"{datetime.fromtimestamp(t):%H:%M:%S}   {format_hashrate(v)}"
-        text = c.create_text(0, 0, text=label, anchor="nw", fill=CHART_TEXT, tags="hover")
+        text = c.create_text(0, 0, text=label, anchor="nw", fill=self.colors["text"], tags="hover")
         x1, y1, x2, y2 = c.bbox(text)
         tw, th = x2 - x1, y2 - y1
         tx = x + 12 if x + 12 + tw + 12 < c.winfo_width() else x - 12 - tw
         ty = max(4, min(y - th - 12, c.winfo_height() - th - 8))
         c.coords(text, tx, ty)
-        bg = c.create_rectangle(tx - 6, ty - 4, tx + tw + 6, ty + th + 4, fill=CHART_SURFACE,
-                                outline="#cccccc", tags="hover")
+        bg = c.create_rectangle(tx - 6, ty - 4, tx + tw + 6, ty + th + 4, fill=self.colors["chart_surface"],
+                                outline=self.colors["hover_border"], tags="hover")
         c.tag_raise(text, bg)
 
     # -- event pump --------------------------------------------------------
@@ -2478,6 +2728,8 @@ class MinerGUI:
                     self._on_pool_test(payload)
                 elif kind == "intensity":
                     self._on_intensity_result(*payload)
+                elif kind == "theme":
+                    self._apply_theme(*payload)
                 elif kind == "orphans":
                     self._on_orphans(*payload)
         except queue.Empty:
