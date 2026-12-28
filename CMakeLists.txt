@@ -1,12 +1,16 @@
 cmake_minimum_required(VERSION 3.23)
 
-project(Hoominer LANGUAGES C CXX CUDA)
+project(Hoominer LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 
 option(HOOMINER_DISABLE_OPENCL "Disable OpenCL support" OFF)
 option(HOOMINER_DISABLE_CUDA "Disable CUDA support" OFF)
+
+if(NOT HOOMINER_DISABLE_CUDA)
+  enable_language(CUDA)
+endif()
 
 if(MSVC)
   add_definitions(-D_CRT_SECURE_NO_WARNINGS -DWIN32_LEAN_AND_MEAN)
@@ -31,6 +35,8 @@ set(HOOMINER_SRC
 
 if(NOT HOOMINER_DISABLE_CUDA)
   list(APPEND HOOMINER_SRC src/cuda-host.cu)
+else()
+  list(APPEND HOOMINER_SRC src/cuda-stub.c)
 endif()
 
 # Hoohash v2 must be bit-exact FP64: never contract a*b+c into an FMA. (MSVC
@@ -160,13 +166,14 @@ endif()
 
 # CUDA runtime (use static cudart to avoid dynamic library dependency)
 if(NOT HOOMINER_DISABLE_CUDA)
-  enable_language(CUDA)
   # Let NVCC use MSVC on Windows automatically
   set_target_properties(hoominer PROPERTIES CUDA_ARCHITECTURES native)
   # Ensure separable compilation is off; we load cubins at runtime
   set_target_properties(hoominer PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
   find_package(CUDAToolkit REQUIRED)
   target_link_libraries(hoominer PRIVATE CUDA::cudart_static)
+else()
+  target_compile_definitions(hoominer PRIVATE HOOMINER_DISABLE_CUDA)
 endif()
 
 # Link order: external libs then project libs
@@ -188,6 +195,17 @@ else()
   else()
     message(FATAL_ERROR "GMP not found. Install via vcpkg: 'vcpkg install gmp:x64-windows'")
   endif()
+endif()
+
+# Linux-specific libs
+if(UNIX)
+  find_path(PCIACCESS_INCLUDE_DIR pciaccess.h)
+  find_library(PCIACCESS_LIBRARY NAMES pciaccess)
+  if(NOT PCIACCESS_INCLUDE_DIR OR NOT PCIACCESS_LIBRARY)
+    message(FATAL_ERROR "libpciaccess not found. Install its development package.")
+  endif()
+  target_include_directories(hoominer PRIVATE ${PCIACCESS_INCLUDE_DIR})
+  target_link_libraries(hoominer PRIVATE ${PCIACCESS_LIBRARY} ${CMAKE_DL_LIBS} m)
 endif()
 
 # Windows-specific libs

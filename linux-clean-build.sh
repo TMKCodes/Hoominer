@@ -1,6 +1,7 @@
 #!/bin/bash
 set -e
 git pull
+git submodule update --init
 # Embed the OpenCL kernel BEFORE compiling so the binary ships the current kernel.
 cd ./algorithms/GPU/OpenCL/Hoohash/
 xxd -i Hoohash.cl > hoohash_cl_data.inc

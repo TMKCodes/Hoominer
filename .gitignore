@@ -25,3 +25,7 @@ __pycache__/
 CLAUDE.md
 tools/gpu-prof/chain_steps.pkl
 .venv-prof/
+
+build-deps/
+build-docker/
+releases/*.sha256sum

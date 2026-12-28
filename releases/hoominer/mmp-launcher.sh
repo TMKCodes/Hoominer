@@ -34,10 +34,16 @@ if [[ ! "$POOL" =~ ^stratum\+(tcp|ssl)://[^:]+:[0-9]+$ ]]; then
   exit 1
 fi
 
-CMD=("hoominer" "--stratum" "$POOL" "--user" "$USER" --disable-cpu)
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CMD=("$DIR/hoominer" "--stratum" "$POOL" "--user" "$USER" --disable-cpu)
 
 if [[ -n "$PASSWORD" ]]; then
   CMD+=("--password" "$PASSWORD")
 fi
 
 CMD+=("${EXTRA_ARGS[@]}")
+
+# Start the miner, unless this script was sourced only to build CMD.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  exec "${CMD[@]}"
+fi

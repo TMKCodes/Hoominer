@@ -13,8 +13,12 @@ extern "C"
 #else
 #include <windows.h>
 #endif
+#ifndef HOOMINER_DISABLE_CUDA
 #include <cuda_runtime.h>
 #include <cuda.h>
+#endif
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +31,26 @@ extern "C"
 #define RANDOM_TYPE_LEAN 0
 #define PRINTF_BUFFER_SIZE (1024 * 1024) // 1MB printf buffer
 #define CUDA_HEADER_BYTES 80              // device header buffer: PEPEPOW block header
+
+#ifdef HOOMINER_DISABLE_CUDA
+  // Built without the CUDA toolkit: just enough of its types for the shared
+  // host code to compile. cuda-stub.c reports no devices.
+  typedef enum
+  {
+    cudaSuccess = 0,
+    cudaErrorNoDevice = 100
+  } cudaError_t;
+  typedef void *cudaStream_t;
+  typedef void *CUmodule;
+  typedef void *CUfunction;
+  struct cudaDeviceProp
+  {
+    int major;
+    int minor;
+    int maxGridSize[3];
+  };
+  cudaError_t cudaSetDevice(int device);
+#endif
 
   // Forward declarations
   typedef struct CudaResult CudaResult;

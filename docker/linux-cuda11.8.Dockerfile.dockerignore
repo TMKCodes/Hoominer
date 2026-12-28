@@ -1,0 +1,9 @@
+*
+!Makefile
+!linux-deps.sh
+!docker/install-cuda.py
+!src
+!algorithms
+!external
+algorithms/hoohash/build
+**/.git

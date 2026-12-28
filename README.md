@@ -107,7 +107,12 @@ python tools/bench.py --best                         # put the fastest verified 
 ## Building
 
 - **Windows:** run `windows-clean-build.bat`. It needs Visual Studio 2022, vcpkg and the CUDA toolkit.
-- **Linux:** run `linux-clean-build.sh`.
+- **Linux:** run `git submodule update --init`, then `./linux-deps.sh` to find missing dependencies (made for Ubuntu 20.04; `--install` installs them with apt, `--cuda` includes the CUDA compiler), then `make`; the miner is `build/hoominer`. It needs gcc, make, cmake, autoconf, automake, libtool, gettext, texinfo and the development files of OpenSSL, GMP, libpciaccess and OpenCL (Arch: `base-devel cmake openssl gmp libpciaccess opencl-headers ocl-icd`). BLAKE3, libmicrohttpd and json-c are taken from `/usr/local/lib` if installed there, otherwise built from the submodules into `build-deps`. With `nvcc` in the `PATH`, `/usr/local/cuda*` or `/opt/cuda` the build includes CUDA (run `make cubins` for its kernels); without it (or with `make CUDA=0`) it mines on OpenCL GPUs and the CPU. `linux-clean-build.sh` pulls, rebuilds everything and packs `releases/hoominer.tar.gz`.
+- **Linux releases, in Docker:** run `./docker-build.sh` (or `./docker-build.sh cuda11.8` / `cuda12.9` for one of them). It needs only Docker, no GPU or CUDA toolkit. Each build goes to `build-docker/<name>` and is packed as `releases/hoominer-<version>-linux-<name>.tar.gz`. Users unpack that and run `./hoominer`, or `./hoominer-gui` for the desktop launcher; they do not need Docker or Python. Keep the files together: the miner loads its CUDA kernels from `cubins`.
+  - `cuda11.8`: glibc 2.31 (Ubuntu 20.04) or newer, NVIDIA drivers from 450, kernels for Kepler (`sm_35`) to RTX 40 (`sm_89`). For older cards and drivers.
+  - `cuda12.9`: glibc 2.17 (CentOS 7) or newer, NVIDIA drivers from 525, kernels for Maxwell (`sm_50`) to RTX 50 (`sm_120`) and newer.
+
+  Both also mine with OpenCL and the CPU, and need `libOpenCL.so.1` (Ubuntu: `ocl-icd-libopencl1`) and the GPU's driver.
 - **Windows release:** run `powershell -ExecutionPolicy Bypass -File windows-package.ps1 -Build`. It writes `releases/hoominer-<version>-windows.zip` and its `.sha1sum` and `.sha256sum` files. The zip holds the miner and its DLLs, the VC++ runtime, the CUDA kernels and the GUI as `hoominer-gui.exe`. The script also needs Python, because it builds the GUI with PyInstaller.
 - **CUDA kernels:** run `algorithms/GPU/CUDA/compile.sh`. It writes the cubins and the PTX fallback to `releases/hoominer/cubins`.
 

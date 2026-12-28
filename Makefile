@@ -26,7 +26,13 @@
 # 	rm -rf external/libpciaccess/build external/libpciaccess/install
 
 # Compiler
-NVCC = nvcc
+# Of several installed toolkits, the oldest: its runtime accepts the oldest
+# drivers (CUDA 11.8: 450+, CUDA 12: 525+) and still runs the newest GPUs.
+NVCC := $(or $(shell command -v nvcc 2>/dev/null),$(firstword $(sort $(wildcard /usr/local/cuda*/bin/nvcc /opt/cuda/bin/nvcc))),nvcc)
+
+# CUDA=1 builds the CUDA backend and needs nvcc; CUDA=0 builds with $(CC) for
+# OpenCL GPUs and the CPU only. Default: whichever this machine can build.
+CUDA ?= $(if $(shell command -v $(NVCC) 2>/dev/null),1,0)
 
 # Flags
 # Set STATIC=0 for a dynamically-linked build (useful for Valgrind/ASan and systems
@@ -65,7 +71,7 @@ $(warning STATIC=1 requested but one or more static archives are missing; fallin
 endif
 endif
 
-CFLAGS = -Xcompiler "-fPIC -g -O0 -Wall -Wextra -fcommon"
+CFLAGS = -Xcompiler "-fPIC -g -O2 -Wall -Wextra -fcommon"
 INCLUDES = -Ialgorithms/blake3/c -I/opt/cuda/include -I/usr/local/include -I/usr/include
 NVCCFLAGS = $(CFLAGS) $(INCLUDES)
 LDFLAGS = -lcudart_static -lm -lOpenCL
@@ -91,6 +97,32 @@ GMP_LIB = -lgmp
 PCIACCESS_LIB = -lpciaccess
 endif
 
+ifneq ($(CUDA),1)
+$(info Building without CUDA (OpenCL and CPU only))
+COMPILE = $(CC)
+CFLAGS = -fPIC -g -O2 -Wall -Wextra -fcommon -pthread -DHOOMINER_DISABLE_CUDA -DCL_TARGET_OPENCL_VERSION=200
+NVCCFLAGS = $(CFLAGS) $(INCLUDES)
+LDFLAGS = -lOpenCL -lm -ldl -pthread
+NO_CONTRACT = -ffp-contract=off
+HOOHASH_ARGS = CC="$(CC)" CFLAGS="-fPIC -g -O2 -ffp-contract=off -I$(CURDIR)/algorithms/blake3/c"
+else
+COMPILE = $(NVCC)
+NO_CONTRACT = -Xcompiler -ffp-contract=off
+HOOHASH_ARGS = CC="$(NVCC)" CFLAGS="-Xcompiler -fPIC,-O2,-ffp-contract=off -g -I$(CURDIR)/algorithms/blake3/c"
+endif
+
+# BLAKE3, libmicrohttpd and json-c: the static archive in /usr/local/lib when
+# it is installed, otherwise built from the git submodule into build-deps/.
+DEPS_DIR = $(CURDIR)/build-deps
+DEP_CMAKE_FLAGS = -DCMAKE_INSTALL_PREFIX=$(DEPS_DIR) -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+	-DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+dep_lib = $(or $(wildcard /usr/local/lib/$(1)),$(DEPS_DIR)/lib/$(1))
+BLAKE3_LIB = $(call dep_lib,libblake3.a)
+MICROHTTPD_LIB = $(call dep_lib,libmicrohttpd.a)
+JSONC_LIB = $(call dep_lib,libjson-c.a)
+DEP_LIBS = $(BLAKE3_LIB) $(MICROHTTPD_LIB) $(JSONC_LIB)
+INCLUDES := -I$(DEPS_DIR)/include $(INCLUDES)
+
 # Directories
 SRC_DIR = src
 BUILD_DIR = build
@@ -100,7 +132,7 @@ MINER_BIN = $(BUILD_DIR)/hoominer
 
 # Source files
 C_SRCS = $(wildcard $(SRC_DIR)/*.c)
-CU_SRCS = $(wildcard $(SRC_DIR)/*.cu)
+CU_SRCS = $(if $(filter 1,$(CUDA)),$(wildcard $(SRC_DIR)/*.cu))
 
 ALL_SRCS = $(C_SRCS) $(CU_SRCS)
 
@@ -113,7 +145,36 @@ all: hoohash $(MINER_BIN)
 # Build static libs
 .PHONY: hoohash hoohash-clean
 hoohash:
-	$(MAKE) -C algorithms/hoohash
+	$(MAKE) -C algorithms/hoohash $(HOOHASH_ARGS)
+
+# Dependencies from the submodules
+$(DEPS_DIR)/lib/libblake3.a:
+	cmake -S algorithms/blake3/c -B $(DEPS_DIR)/src/blake3 $(DEP_CMAKE_FLAGS)
+	cmake --build $(DEPS_DIR)/src/blake3 --target install
+
+$(DEPS_DIR)/lib/libjson-c.a:
+	cmake -S external/json-c -B $(DEPS_DIR)/src/json-c $(DEP_CMAKE_FLAGS) -DBUILD_TESTING=OFF -DBUILD_APPS=OFF -DDISABLE_EXTRA_LIBS=ON
+	cmake --build $(DEPS_DIR)/src/json-c --target install
+
+# Built from a copy: autogen.sh writes into the source tree. The pinned commit
+# lacks src/microhttpd_ws/Makefile.am, which its configure.ac asks for.
+$(DEPS_DIR)/lib/libmicrohttpd.a:
+	rm -rf $(DEPS_DIR)/src/libmicrohttpd
+	mkdir -p $(DEPS_DIR)/src
+	cp -r external/libmicrohttpd $(DEPS_DIR)/src/libmicrohttpd
+	rm -f $(DEPS_DIR)/src/libmicrohttpd/.git
+	mkdir -p $(DEPS_DIR)/src/libmicrohttpd/src/microhttpd_ws
+	touch $(DEPS_DIR)/src/libmicrohttpd/src/microhttpd_ws/Makefile.am
+	cd $(DEPS_DIR)/src/libmicrohttpd && ./autogen.sh && \
+		./configure --prefix=$(DEPS_DIR) --libdir=$(DEPS_DIR)/lib --enable-static --disable-shared \
+			--disable-https --disable-doc --disable-examples --disable-tools --with-pic
+	$(MAKE) -C $(DEPS_DIR)/src/libmicrohttpd install
+
+.PHONY: deps deps-clean
+deps: $(DEP_LIBS)
+
+deps-clean:
+	rm -rf $(DEPS_DIR)
 
 hoohash-clean:
 	$(MAKE) -C algorithms/hoohash clean
@@ -122,24 +183,27 @@ hoohash-clean:
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-# Compile .c files with nvcc
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+# Compile .c files (with nvcc in a CUDA build)
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR) $(DEP_LIBS)
+	$(COMPILE) $(NVCCFLAGS) -c $< -o $@
 
 # Hoohash v2 must be bit-exact FP64: never contract a*b+c into an FMA
-$(BUILD_DIR)/hoohash_v2.o: NVCCFLAGS += -Xcompiler -ffp-contract=off
+$(BUILD_DIR)/hoohash_v2.o: NVCCFLAGS += $(NO_CONTRACT)
+
+# CUDA kernels, which the miner loads from cubins/ next to it
+.PHONY: cubins
+cubins:
+	NVCC="$(NVCC)" algorithms/GPU/CUDA/compile.sh
 
 # Compile .cu files with nvcc
-$(BUILD_DIR)/%.cu.o: $(SRC_DIR)/%.cu | $(BUILD_DIR)
+$(BUILD_DIR)/%.cu.o: $(SRC_DIR)/%.cu | $(BUILD_DIR) $(DEP_LIBS)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 # Link final binary
-$(MINER_BIN): $(OBJS) | $(BUILD_DIR)
-	$(NVCC) -o $@ $(OBJS) \
+$(MINER_BIN): hoohash $(OBJS) | $(BUILD_DIR) $(DEP_LIBS)
+	$(COMPILE) -o $@ $(OBJS) \
 		algorithms/hoohash/build/lib-hoohash.a \
-		/usr/local/lib/libblake3.a \
-		/usr/local/lib/libmicrohttpd.a \
-		/usr/local/lib/libjson-c.a \
+		$(DEP_LIBS) \
 		$(SSL_LIB) \
 		$(CRYPTO_LIB) \
 		$(GMP_LIB) \
