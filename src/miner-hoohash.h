@@ -50,6 +50,7 @@ typedef struct JobQueue JobQueue;
 #define BATCH_SIZE 1000
 #define JOB_FREQUENCY_FACTOR 2
 #define JOB_QUEUE_SIZE 4
+#define CLAIMED_JOBS 64
 #define SOLUTION_QUEUE_SIZE 16
 
 struct QueuedJob
@@ -141,6 +142,13 @@ struct MiningState
    * every hash. */
   volatile unsigned int job_generation;
   volatile unsigned int target_generation;
+  /* Jobs that already had their one submission (hashes of the IDs, a ring) and
+   * the current generation once its job is among them. Under queue_mutex. */
+  uint64_t claimed_jobs[CLAIMED_JOBS];
+  unsigned int claimed_count;
+  volatile unsigned int claimed_generation;
+  double last_job_ms;              /* when the newest job arrived */
+  volatile double job_interval_ms; /* moving average of the time between jobs */
   /* Random per-process offset so separate rigs on the same pool scan
    * different nonce ranges when the pool assigns no extranonce. */
   uint64_t nonce_session_base;
@@ -158,7 +166,7 @@ uint64_t little_endian_to_uint64(const uint8_t *buffer);
 void smallJobHeader(const uint64_t *ids, uint8_t *headerData);
 int hex_to_bytes(const char *hex, uint8_t *bytes, size_t len);
 void print_hex(const char *label, const uint8_t *data, size_t len);
-int submit_mining_solution(const char *worker, const char *job_id, uint64_t nonce, uint8_t *hash, MiningState *ms, StratumContext *ctx, int reporting_index);
+int submit_mining_solution(const char *worker, const char *job_id, uint64_t nonce, uint8_t *hash, MiningState *ms, StratumContext *ctx, int reporting_index, unsigned int job_gen);
 void *mining_cpu_thread(void *arg);
 void *mining_opencl_thread(void *arg);
 void *mining_cuda_thread(void *arg);
@@ -191,7 +199,21 @@ int mining_nonce_follow(NonceRegion *current, int *have_region, uint64_t *pos,
                         NonceRegion fresh, uint64_t first_offset);
 uint64_t mining_nonce_take(const NonceRegion *region, uint64_t *pos, uint64_t count);
 uint64_t mining_autotune_batch(uint64_t current, uint64_t granularity, uint64_t max_size,
-                               double elapsed_ms, int target_ms);
+                               double elapsed_ms, double target_ms);
+/* What a GPU thread has learned about its launches: work items per ms, and the
+ * time a launch takes on top of that. Starts zeroed. */
+typedef struct
+{
+  double rate;
+  double fixed_ms;
+} LaunchModel;
+uint64_t mining_next_batch(StratumContext *ctx, LaunchModel *model, const uint8_t target[DOMAIN_HASH_SIZE],
+                           uint64_t launched, uint64_t granularity, uint64_t max_size, double launch_ms);
+/* One submission per job (see mining_claim_job). */
+void mining_job_arrived(MiningState *ms);
+int mining_claim_job(MiningState *ms, const char *job_id, unsigned int job_gen);
+int mining_job_open(const MiningState *ms, unsigned int job_gen);
+void mining_wait_next_job(StratumContext *ctx, unsigned int job_gen);
 void process_stratum_message(json_object *message, StratumContext *ctx, MiningState *ms);
 
 /* Offline benchmark (--algorithm hoohash or pepepow): verifies every GPU against the CPU reference and

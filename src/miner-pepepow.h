@@ -35,7 +35,7 @@ int submit_pepepow_solution(const char *worker, const char *job_id,
                             const uint8_t *extranonce2, int extranonce2_len,
                             const uint8_t *ntime,
                             MiningState *ms, StratumContext *ctx,
-                            int reporting_index);
+                            int reporting_index, unsigned int job_gen);
 
 /* CPU reference: the PEPEPOW hash of `header` (nonce field ignored) with
  * `nonce` written at offset 76, in the byte order compare_target() expects

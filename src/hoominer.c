@@ -168,6 +168,7 @@ static void cleanup_stratum_connection(StratumContext *ctx)
     ctx->ms->job_queue.head = 0;
     ctx->ms->job_queue.tail = 0;
     ctx->ms->new_job_available = 0;
+    ctx->ms->claimed_count = 0; // the next pool may use the same job IDs
     pthread_mutex_unlock(&ctx->ms->job_queue.queue_mutex);
 
     // Clear extranonce on reconnection to avoid stale data

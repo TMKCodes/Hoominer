@@ -239,7 +239,7 @@ int submit_pepepow_solution(const char *worker, const char *job_id,
                             const uint8_t *extranonce2, int extranonce2_len,
                             const uint8_t *ntime,
                             MiningState *ms, StratumContext *ctx,
-                            int reporting_index)
+                            int reporting_index, unsigned int job_gen)
 {
   if (!worker || !job_id || !extranonce2 || !ntime)
   {
@@ -263,9 +263,6 @@ int submit_pepepow_solution(const char *worker, const char *job_id,
   snprintf(ntime_hex, sizeof(ntime_hex), "%02x%02x%02x%02x",
            ntime[0], ntime[1], ntime[2], ntime[3]);
 
-  printf("PEPEPOW solution found: job=%s nonce=%s ntime=%s en2=%s\n",
-         job_id, nonce_hex, ntime_hex, en2_hex);
-
   char buf[512];
   int written = snprintf(buf, sizeof(buf),
     "{\"method\": \"mining.submit\", \"params\": [\"%s\", \"%s\", \"%s\", \"%s\", \"%s\"], \"id\":4}\n",
@@ -276,12 +273,15 @@ int submit_pepepow_solution(const char *worker, const char *job_id,
     return -1;
   }
 
-  if (stratum_send(ctx, buf, (size_t)written) != 0)
+  if (!mining_claim_job(ms, job_id, job_gen))
+    return 1;
+  printf("PEPEPOW solution found: job=%s nonce=%s ntime=%s en2=%s\n",
+         job_id, nonce_hex, ntime_hex, en2_hex);
+  if (stratum_send_share(ctx, buf, (size_t)written, reporting_index) != 0)
   {
     fprintf(stderr, "submit_pepepow_solution: failed to send share to pool\n");
     return -1;
   }
-  enqueue_int_fifo(&ctx->mining_submit_fifo, reporting_index);
   return 0;
 }
 
@@ -400,7 +400,7 @@ void *mining_cpu_thread_pepepow(void *arg)
     mining_throttle_restart(&throttle);
 
     /* No locks in the hot loop: a new job or difficulty bumps a generation counter. */
-    while (ctx->running && ms->job_generation == job_gen)
+    while (ctx->running && mining_job_open(ms, job_gen))
     {
       if (ms->target_generation != target_gen)
         pepepow_snapshot_target(ms, current_job.block_target, target, &target_gen);
@@ -434,9 +434,7 @@ void *mining_cpu_thread_pepepow(void *arg)
                  current_job_id, nonce);
         submit_pepepow_solution(ctx->worker, current_job_id,
                                 nonce, job_extranonce2, job_extranonce2_len,
-                                job_ntime, ms, ctx, reporting_index);
-        /* Do not break — continue mining the same job (submit multiple shares
-         * like a standard Bitcoin stratum miner does). */
+                                job_ntime, ms, ctx, reporting_index, job_gen);
       }
 
       pos += step;
@@ -456,6 +454,7 @@ void *mining_cpu_thread_pepepow(void *arg)
       printf("PEPEPOW: job %s: %.3f ms, %d nonces\n",
              current_job_id, elapsed_ms, nonces_processed);
     }
+    mining_wait_next_job(ctx, job_gen);
   }
 
   free(current_job_id);
@@ -630,6 +629,7 @@ void *mining_opencl_thread_pepepow(void *arg)
   cl_ulong global_work_size = ctx->opencl_resources[thread_index].max_global_work_size;
   time_t last_opencl_reset  = time(NULL);
   uint8_t local_target[DOMAIN_HASH_SIZE];
+  LaunchModel model = {0};
   unsigned int target_gen = 0;
   NonceRegion region = {0};
   int have_region = 0;
@@ -703,7 +703,7 @@ void *mining_opencl_thread_pepepow(void *arg)
     mining_nonce_follow(&region, &have_region, &pos, mining_nonce_region32(ctx, reporting_index), 0);
     mining_throttle_restart(&throttle);
 
-    while (ctx->running && ms->job_generation == job_gen)
+    while (ctx->running && mining_job_open(ms, job_gen))
     {
       if (ctx->config->opencl_reset_interval > 0 &&
           time(NULL) - last_opencl_reset >= ctx->config->opencl_reset_interval)
@@ -804,18 +804,16 @@ void *mining_opencl_thread_pepepow(void *arg)
                    current_job_id, winning_nonce);
           submit_pepepow_solution(ctx->worker, current_job_id,
                                   winning_nonce, job_extranonce2, job_extranonce2_len,
-                                  job_ntime, ms, ctx, reporting_index);
-          /* Do not break — continue mining the same job (Bitcoin stratum allows
-           * multiple shares per job; keep hashing until the pool sends a new job). */
+                                  job_ntime, ms, ctx, reporting_index, job_gen);
         }
       }
 
       /* Stay well inside the 32-bit nonce space per device. */
-      global_work_size = mining_autotune_batch(global_work_size, local_work_size,
-                                               (uint64_t)1 << 28, launch_ms,
-                                               ctx->config->gpu_batch_ms);
+      global_work_size = mining_next_batch(ctx, &model, local_target, global_work_size, local_work_size,
+                                           (uint64_t)1 << 28, launch_ms);
       mining_throttle_step(ctx, &throttle, ctx->config->gpu_intensity, 0.0);
     }
+    mining_wait_next_job(ctx, job_gen);
   }
 
   free(current_job_id);
@@ -856,6 +854,7 @@ void *mining_cuda_thread_pepepow(void *arg)
     resource->optimal_grid_size = (size_t)max_grid;
 
   uint8_t local_target[DOMAIN_HASH_SIZE];
+  LaunchModel model = {0};
   unsigned int target_gen = 0;
   NonceRegion region = {0};
   int have_region = 0;
@@ -925,7 +924,7 @@ void *mining_cuda_thread_pepepow(void *arg)
     mining_nonce_follow(&region, &have_region, &pos, mining_nonce_region32(ctx, reporting_index), 0);
     mining_throttle_restart(&throttle);
 
-    while (ctx->running && ms->job_generation == job_gen)
+    while (ctx->running && mining_job_open(ms, job_gen))
     {
       if (ms->target_generation != target_gen)
         pepepow_snapshot_target(ms, current_job.block_target, local_target, &target_gen);
@@ -979,14 +978,15 @@ void *mining_cuda_thread_pepepow(void *arg)
             printf("PEPEPOW CUDA solution found: job=%s nonce=0x%08x\n", current_job_id, winning_nonce);
           submit_pepepow_solution(ctx->worker, current_job_id,
                                   winning_nonce, job_extranonce2, job_extranonce2_len,
-                                  job_ntime, ms, ctx, reporting_index);
+                                  job_ntime, ms, ctx, reporting_index, job_gen);
         }
       }
 
-      resource->optimal_grid_size = (size_t)mining_autotune_batch(resource->optimal_grid_size, 1, max_grid,
-                                                                  launch_ms, ctx->config->gpu_batch_ms);
+      resource->optimal_grid_size = (size_t)(mining_next_batch(ctx, &model, local_target, batch, block_size,
+                                                               max_grid * block_size, launch_ms) / block_size);
       mining_throttle_step(ctx, &throttle, ctx->config->gpu_intensity, 0.0);
     }
+    mining_wait_next_job(ctx, job_gen);
   }
 
   free(current_job_id);

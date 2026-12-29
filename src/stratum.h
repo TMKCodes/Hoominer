@@ -82,7 +82,8 @@ struct StratumContext
   MiningState *ms;
   pthread_t recv_thread;
   int recv_thread_created;
-  IntFifo mining_submit_fifo;
+  IntFifo mining_submit_fifo; // device of every share the pool has not answered yet, in send order
+  pthread_mutex_t submit_mutex; // keeps that order equal to the order on the wire
   HoominerConfig *config;
 };
 
@@ -93,6 +94,7 @@ int stratum_subscribe(int sockfd, StratumContext *ctx, SSL *ssl);
 int stratum_authenticate(int sockfd, const char *username, const char *password, SSL *ssl);
 int connect_to_stratum_server(const char *hostname, int port);
 int stratum_send(StratumContext *ctx, const char *buf, size_t len);
+int stratum_send_share(StratumContext *ctx, const char *buf, size_t len, int reporting_index);
 int init_ssl_connection(StratumContext *ctx);
 void process_stratum_message(json_object *message, StratumContext *ctx, MiningState *ms);
 void free_stratum_context(StratumContext *ctx);

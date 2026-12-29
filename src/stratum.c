@@ -52,6 +52,7 @@ StratumContext *init_stratum_context()
   ctx->disable_gpu = 0;
   ctx->recv_thread_created = 0;
   init_int_fifo(&ctx->mining_submit_fifo);
+  pthread_mutex_init(&ctx->submit_mutex, NULL);
 
   // Initialize OpenSSL only if needed later
   SSL_load_error_strings();
@@ -118,6 +119,9 @@ int start_stratum_connection(StratumContext *ctx, HoominerConfig *config, const 
   winsock_init_once();
   // Mining threads submit shares as ctx->worker; it must match the authorized user.
   ctx->worker = username;
+  // Shares the previous connection left unanswered never will be. (No mining
+  // or receive thread runs here.)
+  clear_int_fifo(&ctx->mining_submit_fifo);
   if (config->stratum_urls_num > 0)
   {
     printf("Stratum URLs:\n");
@@ -491,9 +495,7 @@ void process_stratum_message(json_object *message, StratumContext *ctx, MiningSt
             new_job->completed = 0;
             generateHoohashMatrix(header, new_job->matrix);
             ms->job_queue.tail = next_tail;
-            ms->new_job_available = 1;
-            ms->job_generation++;
-            pthread_cond_broadcast(&ms->job_queue.queue_cond);
+            mining_job_arrived(ms);
             malloc_trim(0);
           }
           else
@@ -584,9 +586,7 @@ void process_stratum_message(json_object *message, StratumContext *ctx, MiningSt
             printf("PEPEPOW: new job %s ntime=%s\n", pp_job->job_id, ntime);
 
           ms->job_queue.tail    = pp_next_tail;
-          ms->new_job_available = 1;
-          ms->job_generation++;
-          pthread_cond_broadcast(&ms->job_queue.queue_cond);
+          mining_job_arrived(ms);
           malloc_trim(0);
         }
         else
@@ -893,6 +893,20 @@ int stratum_send(StratumContext *ctx, const char *buf, size_t len)
     }
   }
   pthread_mutex_unlock(&ctx->io_mutex);
+  return rc;
+}
+
+/*
+ * Send a share and remember which device found it: the receive thread assigns
+ * the pool's answers to devices in the order the shares were sent. The entry
+ * is queued before sending, because the answer can arrive before send returns.
+ */
+int stratum_send_share(StratumContext *ctx, const char *buf, size_t len, int reporting_index)
+{
+  pthread_mutex_lock(&ctx->submit_mutex);
+  enqueue_int_fifo(&ctx->mining_submit_fifo, reporting_index);
+  int rc = stratum_send(ctx, buf, len);
+  pthread_mutex_unlock(&ctx->submit_mutex);
   return rc;
 }
 

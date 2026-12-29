@@ -1,5 +1,6 @@
 #include "miner-hoohash.h"
 #include <time.h>
+#include <math.h>
 #include <stdint.h>
 #include <inttypes.h>
 #ifndef _WIN32
@@ -150,10 +151,8 @@ static int encode_hex_into(const uint8_t *bytes, size_t length, char *out, size_
   return 0;
 }
 
-int submit_mining_solution(const char *worker, const char *job_id, uint64_t nonce, uint8_t *hash, MiningState *ms, StratumContext *ctx, int reporting_index)
+int submit_mining_solution(const char *worker, const char *job_id, uint64_t nonce, uint8_t *hash, MiningState *ms, StratumContext *ctx, int reporting_index, unsigned int job_gen)
 {
-  (void)ms;
-  // A share does not end the job: keep hashing it until the pool sends a new one.
   if (!worker || !job_id || !hash)
   {
     fprintf(stderr, "submit_mining_solution: invalid parameters\n");
@@ -169,8 +168,6 @@ int submit_mining_solution(const char *worker, const char *job_id, uint64_t nonc
     return -1;
   }
 
-  printf("Solution found, Nonce: %" PRIu64 ", PoW hash: %s\n", (uint64_t)nonce, hash_hex);
-
   char submission_buffer[4096];
   int written = snprintf(submission_buffer, sizeof(submission_buffer),
                          "{\"id\":1,\"method\":\"mining.submit\",\"params\":[\"%s\",\"%s\",\"%s\",\"%s\"]}\n",
@@ -181,13 +178,19 @@ int submit_mining_solution(const char *worker, const char *job_id, uint64_t nonc
     return -1;
   }
 
-  int ret = stratum_send(ctx, submission_buffer, (size_t)written);
+  if (!mining_claim_job(ms, job_id, job_gen))
+    return 1;
+  int ret = stratum_send_share(ctx, submission_buffer, (size_t)written, reporting_index);
+  /* One write, after sending: stdout is unbuffered, and printf then writes
+   * piecemeal, which on Windows takes ~0.4 ms. */
+  char line[160];
+  int line_len = snprintf(line, sizeof(line), "Solution found, Nonce: %" PRIu64 ", PoW hash: %s\n", nonce, hash_hex);
+  fwrite(line, 1, (size_t)line_len, stdout);
   if (ret != 0)
   {
     fprintf(stderr, "submit_mining_solution: failed to send share to pool\n");
     return -1;
   }
-  enqueue_int_fifo(&ctx->mining_submit_fifo, reporting_index);
   return 0;
 }
 
@@ -412,11 +415,11 @@ uint64_t mining_nonce_take(const NonceRegion *region, uint64_t *pos, uint64_t co
  * job change. The result is a multiple of `granularity` in [granularity, max].
  */
 uint64_t mining_autotune_batch(uint64_t current, uint64_t granularity, uint64_t max_size,
-                               double elapsed_ms, int target_ms)
+                               double elapsed_ms, double target_ms)
 {
-  if (target_ms <= 0 || elapsed_ms <= 0.0 || granularity == 0 || current == 0)
+  if (target_ms <= 0.0 || elapsed_ms <= 0.0 || granularity == 0 || current == 0)
     return current;
-  double ratio = (double)target_ms / elapsed_ms;
+  double ratio = target_ms / elapsed_ms;
   if (ratio > 0.9 && ratio < 1.1)
     return current;
   if (ratio > 2.0)
@@ -432,6 +435,122 @@ uint64_t mining_autotune_batch(uint64_t current, uint64_t granularity, uint64_t 
   if (next > max_aligned)
     next = max_aligned;
   return next;
+}
+
+/*
+ * Batch size for the next GPU launch, after one of `launched` work items that
+ * took `launch_ms`. Launches aim at --gpu-batch-ms (0 = keep the size), or less
+ * when that would waste more than the extra launches cost:
+ * - At most half the time between jobs, so the miner keeps up with fast networks.
+ * - A job takes one submission, so what a launch hashes after its first winner
+ *   is lost. The size that solves the most jobs per second is the n with the
+ *   highest (1 - e^(-p n)) / (fixed_ms + n / rate), where p is the chance that a
+ *   hash meets the target. For x = p n that is e^x - 1 - x = p * rate * fixed_ms.
+ */
+uint64_t mining_next_batch(StratumContext *ctx, LaunchModel *model, const uint8_t target[DOMAIN_HASH_SIZE],
+                           uint64_t launched, uint64_t granularity, uint64_t max_size, double launch_ms)
+{
+  if (ctx->config->gpu_batch_ms <= 0 || launched == 0 || launch_ms <= 0.0 || granularity == 0)
+    return launched;
+
+  /* A launch takes fixed_ms (start, read back, kernel latency) + n / rate. The
+   * rate is the best one seen; fixed_ms is a moving average of the rest that
+   * rises slowly, so a launch delayed by other programs hardly counts. */
+  if ((double)launched / launch_ms > model->rate)
+    model->rate = (double)launched / launch_ms;
+  const double fixed = launch_ms - (double)launched / model->rate;
+  model->fixed_ms += (fixed - model->fixed_ms) * (fixed > model->fixed_ms ? 0.05 : 0.3);
+  const double fixed_ms = model->fixed_ms > 0.2 ? model->fixed_ms : 0.2;
+
+  double want_ms = ctx->ms->job_interval_ms / 2.0;
+  if (want_ms < 5.0)
+    want_ms = 5.0;
+  if (want_ms > ctx->config->gpu_batch_ms)
+    want_ms = ctx->config->gpu_batch_ms;
+  uint64_t next = mining_autotune_batch(launched, granularity, max_size,
+                                        model->fixed_ms + (double)launched / model->rate, want_ms);
+
+  double chance = 0.0; /* the target is big-endian */
+  for (int i = DOMAIN_HASH_SIZE - 1; i >= 0; i--)
+    chance = (chance + target[i]) / 256.0;
+  if (chance > 0.0)
+  {
+    const double c = chance * model->rate * fixed_ms;
+    double x = sqrt(2.0 * c); /* above the root, so Newton's method closes in from one side */
+    if (x > 30.0)
+      x = 30.0;
+    for (int i = 0; i < 40; i++)
+      x -= (exp(x) - 1.0 - x - c) / (exp(x) - 1.0);
+    const double best = x / chance;
+    if (best < (double)next)
+      next = best > (double)granularity ? (uint64_t)(best / (double)granularity) * granularity : granularity;
+  }
+  return next;
+}
+
+/* A new job is in the queue: wake the waiting threads. Call under queue_mutex. */
+void mining_job_arrived(MiningState *ms)
+{
+  const double now = mining_now_ms();
+  double gap = now - ms->last_job_ms; /* the first gap is huge: counts as 1 s */
+  if (gap > 1000.0)
+    gap = 1000.0;
+  ms->job_interval_ms = ms->last_job_ms > 0.0 ? ms->job_interval_ms * 0.9 + gap * 0.1 : 1000.0;
+  ms->last_job_ms = now;
+  ms->new_job_available = 1;
+  ms->job_generation++;
+  pthread_cond_broadcast(&ms->job_queue.queue_cond);
+}
+
+/*
+ * One submission per job, over all devices: several blocks from one job are
+ * siblings that only burden the network. Returns 1 for the first caller with
+ * this job ID and 0 for all others. Goes by ID, not generation, because a pool
+ * may announce a job again.
+ */
+int mining_claim_job(MiningState *ms, const char *job_id, unsigned int job_gen)
+{
+  uint64_t key = 0xCBF29CE484222325ULL; /* FNV-1a */
+  for (const char *c = job_id; *c; c++)
+    key = (key ^ (uint8_t)*c) * 0x100000001B3ULL;
+
+  int first = 1;
+  pthread_mutex_lock(&ms->job_queue.queue_mutex);
+  for (unsigned int i = 0; i < ms->claimed_count && i < CLAIMED_JOBS; i++)
+    if (ms->claimed_jobs[i] == key)
+      first = 0;
+  if (first)
+    ms->claimed_jobs[ms->claimed_count++ % CLAIMED_JOBS] = key;
+  if (ms->job_generation == job_gen)
+    ms->claimed_generation = job_gen;
+  pthread_mutex_unlock(&ms->job_queue.queue_mutex);
+  return first;
+}
+
+/* The job is current and nothing was submitted for it yet: keep hashing it. */
+int mining_job_open(const MiningState *ms, unsigned int job_gen)
+{
+  return ms->job_generation == job_gen && ms->claimed_generation != job_gen;
+}
+
+/* If the current job already has its submission, sleep until the next one arrives. */
+void mining_wait_next_job(StratumContext *ctx, unsigned int job_gen)
+{
+  MiningState *ms = ctx->ms;
+  pthread_mutex_lock(&ms->job_queue.queue_mutex);
+  while (ctx->running && ms->job_generation == job_gen && ms->claimed_generation == job_gen)
+  {
+    struct timespec until; /* wake up now and then to notice a stop */
+    timespec_get(&until, TIME_UTC);
+    until.tv_nsec += 100000000L;
+    if (until.tv_nsec >= 1000000000L)
+    {
+      until.tv_sec++;
+      until.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&ms->job_queue.queue_cond, &ms->job_queue.queue_mutex, &until);
+  }
+  pthread_mutex_unlock(&ms->job_queue.queue_mutex);
 }
 
 /* Copy the newest job. Returns 0 if there is none or it is not runnable. */
@@ -533,7 +652,7 @@ void *mining_cpu_thread(void *arg)
     mining_throttle_restart(&throttle);
 
     // No locks in the hot loop: a new job or difficulty bumps a generation counter.
-    while (ctx->running && ms->job_generation == job_gen)
+    while (ctx->running && mining_job_open(ms, job_gen))
     {
       if (ms->target_generation != target_gen)
         mining_snapshot_target(ms, target, &target_gen);
@@ -553,8 +672,7 @@ void *mining_cpu_thread(void *arg)
       {
         if (ctx->config->debug == 1)
           printf("Submitting solution for job %s\n", current_job_id);
-        submit_mining_solution(ctx->worker, current_job_id, state.Nonce, result, ms, ctx, reporting_index);
-        // Keep mining this job; more shares may follow.
+        submit_mining_solution(ctx->worker, current_job_id, state.Nonce, result, ms, ctx, reporting_index, job_gen);
       }
       pos += step;
       if (pos >= region.size)
@@ -570,6 +688,7 @@ void *mining_cpu_thread(void *arg)
       double elapsed_ms = elapsed_ns / 1e6;
       printf("Job %s: runtime: %.3f ms, and nonces processed %" PRIu64 "\n", current_job_id, elapsed_ms, nonces_processed_for_job);
     }
+    mining_wait_next_job(ctx, job_gen);
   }
 
   free(current_job_id);
@@ -630,6 +749,7 @@ void *mining_opencl_thread(void *arg)
   unsigned int target_gen = 0;
   NonceRegion region = {0};
   int have_region = 0;
+  LaunchModel model = {0};
   uint64_t pos = 0;
   MiningThrottle throttle;
   mining_throttle_restart(&throttle);
@@ -660,7 +780,7 @@ void *mining_opencl_thread(void *arg)
     cl_ulong nonces_processed_for_job = 0;
     mining_throttle_restart(&throttle);
 
-    while (ctx->running && ms->job_generation == job_gen)
+    while (ctx->running && mining_job_open(ms, job_gen))
     {
       if (ctx->config->opencl_reset_interval > 0 && time(NULL) - last_opencl_reset >= ctx->config->opencl_reset_interval)
       {
@@ -720,11 +840,10 @@ void *mining_opencl_thread(void *arg)
       {
         if (ctx->config->debug == 1)
           printf("Submitting solution for job %s\n", current_job_id);
-        submit_mining_solution(ctx->worker, current_job_id, result.nonce, cpu_hash, ms, ctx, reporting_index);
-        // Keep mining this job from the next nonce range.
+        submit_mining_solution(ctx->worker, current_job_id, result.nonce, cpu_hash, ms, ctx, reporting_index, job_gen);
       }
-      global_work_size = mining_autotune_batch(global_work_size, local_work_size, GPU_MAX_WORK_ITEMS,
-                                               launch_ms, ctx->config->gpu_batch_ms);
+      global_work_size = mining_next_batch(ctx, &model, target, global_work_size, local_work_size,
+                                           GPU_MAX_WORK_ITEMS, launch_ms);
       mining_throttle_step(ctx, &throttle, ctx->config->gpu_intensity, 0.0);
     }
     if (ctx->config->debug == 1)
@@ -736,6 +855,7 @@ void *mining_opencl_thread(void *arg)
       printf("Job %s: runtime: %.3f ms, nonces processed %" PRIu64 ", batch %" PRIu64 "\n",
              current_job_id, elapsed_ms, (uint64_t)nonces_processed_for_job, (uint64_t)global_work_size);
     }
+    mining_wait_next_job(ctx, job_gen);
   }
 
   free(current_job_id);
@@ -785,6 +905,7 @@ void *mining_cuda_thread(void *arg)
   unsigned int target_gen = 0;
   NonceRegion region = {0};
   int have_region = 0;
+  LaunchModel model = {0};
   uint64_t pos = 0;
   MiningThrottle throttle;
   mining_throttle_restart(&throttle);
@@ -815,7 +936,7 @@ void *mining_cuda_thread(void *arg)
     mining_throttle_restart(&throttle);
     uint64_t nonces_processed_for_job = 0;
 
-    while (ctx->running && ms->job_generation == job_gen)
+    while (ctx->running && mining_job_open(ms, job_gen))
     {
       if (ms->target_generation != target_gen)
         mining_snapshot_target(ms, target, &target_gen);
@@ -843,12 +964,11 @@ void *mining_cuda_thread(void *arg)
       {
         if (ctx->config->debug == 1)
           printf("Submitting solution for job %s\n", current_job_id);
-        submit_mining_solution(ctx->worker, current_job_id, result.nonce, cpu_result, ms, ctx, reporting_index);
-        // Keep mining this job from the next nonce range.
+        submit_mining_solution(ctx->worker, current_job_id, result.nonce, cpu_result, ms, ctx, reporting_index, job_gen);
       }
 
-      resource->optimal_grid_size = (size_t)mining_autotune_batch(resource->optimal_grid_size, 1, max_grid,
-                                                                  launch_ms, ctx->config->gpu_batch_ms);
+      resource->optimal_grid_size = (size_t)(mining_next_batch(ctx, &model, target, batch, block_size,
+                                                               max_grid * block_size, launch_ms) / block_size);
       mining_throttle_step(ctx, &throttle, ctx->config->gpu_intensity, 0.0);
     }
 
@@ -861,6 +981,7 @@ void *mining_cuda_thread(void *arg)
       printf("Job %s: runtime: %.3f ms, nonces processed %" PRIu64 ", grid %zu\n",
              current_job_id, elapsed_ms, nonces_processed_for_job, resource->optimal_grid_size);
     }
+    mining_wait_next_job(ctx, job_gen);
   }
 
   free(current_job_id);
